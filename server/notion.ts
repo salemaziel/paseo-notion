@@ -9,7 +9,7 @@ import { linkParents } from "../shared/tree";
 type Json = any;
 
 const API = "https://api.notion.com/v1";
-const VERSION = "2025-09-03";
+const VERSION = "2026-03-11";
 const CACHE_DIR = join(homedir(), ".cache", "paseo-notion");
 const cacheFile = (tokenHash: string) => join(CACHE_DIR, `index-${tokenHash}.json`);
 const INDEX_STALE_MS = 10 * 60_000;
@@ -155,7 +155,7 @@ async function buildIndex(token: string, knownBlockParents: Record<string, strin
 
   const nodes = await Promise.all(
     results
-      .filter((item) => !item.in_trash && !item.archived)
+      .filter((item) => !item.in_trash)
       .map(
         async (item): Promise<NotionNode> => ({
           id: item.id,
@@ -373,10 +373,15 @@ export async function editPage(token: string, pageId: string, change: BlockChang
               ...(type === "to_do" ? { checked: !!props.checked } : {}),
               ...(type === "callout" && props.emoji ? { icon: { type: "emoji", emoji: props.emoji } } : {}),
             };
+      const position = change.afterId
+        ? { type: "after_block", after_block: { id: change.afterId } }
+        : change.atStart
+          ? { type: "start" }
+          : undefined;
       const created = await notion(
         token,
         `/blocks/${change.parentId}/children`,
-        { children: [{ object: "block", type, [type]: value }], after: change.afterId },
+        { children: [{ object: "block", type, [type]: value }], position },
         "PATCH",
       );
       // Created first, so a failure here leaves a duplicate instead of losing the text.

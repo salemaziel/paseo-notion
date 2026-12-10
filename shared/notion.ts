@@ -132,12 +132,13 @@ const editable = z.enum(EDITABLE_TYPES);
 const blockChange = z.discriminatedUnion("op", [
   z.object({ op: z.literal("text"), blockId: notionId, type: editable, richText }),
   z.object({ op: z.literal("check"), blockId: notionId, checked: z.boolean() }),
-  // Adds a block at the end of `parentId`, or after `afterId`. With `removeId` it stands in for that
-  // block, which is how a block moves or changes type: Notion's API can do neither in place.
+  // Adds a block at the end of `parentId`, after `afterId`, or first with `atStart`. With `removeId` it stands
+  // in for that block, which is how a block moves or changes type: Notion's API can do neither in place.
   z.object({
     op: z.literal("insert"),
     parentId: notionId,
     afterId: notionId.optional(),
+    atStart: z.boolean().optional(),
     type: editable,
     richText,
     removeId: notionId.optional(),

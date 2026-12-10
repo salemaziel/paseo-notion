@@ -43,6 +43,10 @@ const flat = (blocks: Block[]): Block[] => blocks.flatMap((block) => [block, ...
 const drop = (blocks: Block[], id: string) => editSiblings(blocks, id, (list, i) => list.filter((_, j) => j !== i));
 const putAfter = (blocks: Block[], id: string, block: Block) =>
   editSiblings(blocks, id, (list, i) => [...list.slice(0, i + 1), block, ...list.slice(i + 1)]);
+const putBefore = (blocks: Block[], id: string, block: Block) =>
+  editSiblings(blocks, id, (list, i) => [...list.slice(0, i), block, ...list.slice(i)]);
+/** Where a block goes in its parent: after `afterId`, first with `atStart`, else last. */
+type Place = { parentId: string; afterId?: string; atStart?: boolean };
 const putInside = (blocks: Block[], id: string, block: Block) =>
   editSiblings(blocks, id, (list, i) =>
     list.map((item, j) =>
@@ -107,7 +111,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
 
   // Sends a block the page already shows. With `remove`, the new block stands in for the one Notion has
   // under the same ID: Notion cannot move a block or change its type, so both remake it.
-  const create = (block: Block, to: { parentId: string; afterId?: string }, remove = false) => {
+  const create = (block: Block, to: Place, remove = false) => {
     const value = block[block.type] ?? {};
     const props = {
       color: value.color,
@@ -132,7 +136,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
     type,
     [type]: type === block.type ? { ...block[type], rich_text: richText } : { rich_text: richText, color: block[block.type]?.color },
   });
-  const remake = (moved: Block, to: { parentId: string; afterId?: string }, apply: (blocks: Block[]) => Block[]) => {
+  const remake = (moved: Block, to: Place, apply: (blocks: Block[]) => Block[]) => {
     setBlocks(apply);
     setEpoch((count) => count + 1);
     create(moved, to, true);
@@ -181,9 +185,11 @@ export function useEditor(space: string | null, id: string): BlockEditor {
         setEditing(copy.id);
         create(copy, { parentId, afterId: block.id });
       } else if (action === "up") {
-        // The block above goes below this one instead: Notion's API cannot put a block first in a list.
-        if (!previous || !movable(previous)) return false;
-        remake(previous, { parentId, afterId: block.id }, (list) => putAfter(drop(list, previous.id), block.id, previous));
+        if (!previous || !movable(block)) return false;
+        const above = at.list[at.index - 2];
+        remake(moved, above ? { parentId, afterId: above.id } : { parentId, atStart: true }, (list) =>
+          putBefore(drop(list, block.id), previous.id, moved),
+        );
         return true;
       } else if (action === "down") {
         if (!next || !movable(block)) return false;
