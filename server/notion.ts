@@ -366,12 +366,13 @@ export async function editPage(token: string, pageId: string, change: BlockChang
       const { type, props = {} } = change;
       const value =
         type === "code"
-          ? { rich_text: change.richText, language: props.language ?? "plain text" }
+          ? { rich_text: change.richText, language: props.language ?? "plain text", ...(props.caption ? { caption: props.caption } : {}) }
           : {
               rich_text: change.richText,
               color: props.color,
               ...(type === "to_do" ? { checked: !!props.checked } : {}),
-              ...(type === "callout" && props.emoji ? { icon: { type: "emoji", emoji: props.emoji } } : {}),
+              ...(type.startsWith("heading_") && props.toggleable ? { is_toggleable: true } : {}),
+              ...(type === "callout" && props.icon ? { icon: props.icon } : {}),
             };
       const position = change.afterId
         ? { type: "after_block", after_block: { id: change.afterId } }

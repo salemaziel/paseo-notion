@@ -8,6 +8,7 @@
   "loading": "불러오는 중",
   "saveFailed": "노션에 저장하지 못했습니다: {{message}}",
   "cannotMove": "하위 블록이 있는 블록은 옮기거나 바꿀 수 없습니다",
+  "cannotMoveIcon": "업로드한 아이콘이 있는 콜아웃은 옮길 수 없습니다. 노션의 아이콘 링크가 만료되기 때문입니다",
   "todo": "할 일",
   "linkedPage": "링크된 페이지",
   "unsupportedBlock": "노션 API가 내용을 주지 않는 블록입니다.",

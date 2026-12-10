@@ -128,6 +128,11 @@ const richText = z.array(
   ]),
 );
 const editable = z.enum(EDITABLE_TYPES);
+const blockIcon = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("emoji"), emoji: z.string() }),
+  z.object({ type: z.literal("external"), external: z.object({ url: z.string().url() }) }),
+  z.object({ type: z.literal("custom_emoji"), custom_emoji: z.object({ id: z.string() }) }),
+]);
 
 const blockChange = z.discriminatedUnion("op", [
   z.object({ op: z.literal("text"), blockId: notionId, type: editable, richText }),
@@ -142,12 +147,26 @@ const blockChange = z.discriminatedUnion("op", [
     type: editable,
     richText,
     removeId: notionId.optional(),
-    props: z.object({ color: z.string(), checked: z.boolean(), language: z.string(), emoji: z.string() }).partial().optional(),
+    props: z
+      .object({
+        color: z.string(),
+        checked: z.boolean(),
+        language: z.string(),
+        /** Headings that fold their children. */
+        toggleable: z.boolean(),
+        /** Callout icons; Notion-hosted files are not here because their URLs expire. */
+        icon: blockIcon,
+        /** Code block captions. */
+        caption: richText,
+      })
+      .partial()
+      .optional(),
   }),
   z.object({ op: z.literal("delete"), blockId: notionId }),
   z.object({ op: z.literal("title"), richText, title: z.string() }),
 ]);
 export type BlockChange = z.infer<typeof blockChange>;
+export type BlockIcon = z.infer<typeof blockIcon>;
 
 export const editRpc = defineRpc({
   name: "notion.edit",

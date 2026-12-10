@@ -13,7 +13,7 @@ import {
   type RichItem,
   richTextRequest,
 } from "../shared/edit";
-import { type BlockChange, editRpc, type NotionPage } from "../shared/notion";
+import { type BlockChange, type BlockIcon, editRpc, type NotionPage } from "../shared/notion";
 import { messages } from "./messages";
 import type { Block } from "./Blocks";
 import { pageKey } from "./data";
@@ -64,6 +64,19 @@ let serial = 0;
 const localId = () => `local-${++serial}`;
 const ID_FIELDS = ["blockId", "parentId", "afterId", "removeId"];
 const parentOf = (block: Block): string | undefined => block.parent?.page_id ?? block.parent?.block_id;
+/** A callout icon in Notion's request form, or undefined for icons Notion hosts, whose URLs expire. */
+const iconRequest = (icon: Block[string]): BlockIcon | undefined => {
+  switch (icon?.type) {
+    case "emoji":
+      return { type: "emoji", emoji: icon.emoji };
+    case "external":
+      return { type: "external", external: { url: icon.external.url } };
+    case "custom_emoji":
+      return { type: "custom_emoji", custom_emoji: { id: icon.custom_emoji.id } };
+    default:
+      return undefined;
+  }
+};
 
 /** Edits the open page: the page shows each change at once and Notion receives them one by one. */
 export function useEditor(space: string | null, id: string): BlockEditor {
@@ -117,7 +130,9 @@ export function useEditor(space: string | null, id: string): BlockEditor {
       color: value.color,
       checked: value.checked,
       language: value.language,
-      emoji: value.icon?.emoji,
+      toggleable: value.is_toggleable,
+      icon: iconRequest(value.icon),
+      caption: value.caption?.length ? richTextRequest(value.caption) : undefined,
     };
     send(
       {
@@ -131,26 +146,36 @@ export function useEditor(space: string | null, id: string): BlockEditor {
       (created) => created && alias.current.set(block.id, created.id),
     );
   };
-  const withText = (block: Block, richText: RichItem[], type = block.type): Block => ({
-    ...block,
-    type,
-    [type]: type === block.type ? { ...block[type], rich_text: richText } : { rich_text: richText, color: block[block.type]?.color },
-  });
+  const withText = (block: Block, richText: RichItem[], type = block.type): Block => {
+    const value = block[block.type] ?? {};
+    // A heading turned into another heading keeps folding its children.
+    const folds = type.startsWith("heading_") && block.type.startsWith("heading_") && value.is_toggleable;
+    return {
+      ...block,
+      type,
+      [type]: type === block.type ? { ...value, rich_text: richText } : { rich_text: richText, color: value.color, ...(folds ? { is_toggleable: true } : {}) },
+    };
+  };
   const remake = (moved: Block, to: Place, apply: (blocks: Block[]) => Block[]) => {
     setBlocks(apply);
     setEpoch((count) => count + 1);
     create(moved, to, true);
   };
-  // Deleting a block deletes its children, so a block that has any stays where it is.
-  const movable = (block: Block) => {
+  // Deleting a block deletes its children, so a block that has any stays where it is. A move remakes the
+  // block, so a callout whose icon Notion hosts stays too: its signed URL cannot be sent back.
+  const movable = (block: Block, keepsType = true) => {
     if (block.has_children) toast.error(t("cannotMove"));
+    else if (keepsType && block.type === "callout" && block.callout?.icon && !iconRequest(block.callout.icon)) {
+      toast.error(t("cannotMoveIcon"));
+      return false;
+    }
     return !block.has_children && (EDITABLE_TYPES as readonly string[]).includes(block.type);
   };
 
   return {
     turnInto(block, type, richText) {
       const parentId = parentOf(block);
-      if (type === block.type || !parentId || !movable(block)) return false;
+      if (type === block.type || !parentId || !movable(block, false)) return false;
       const turned = withText(block, richText, type);
       remake(turned, { parentId, afterId: block.id }, (blocks) =>
         editSiblings(blocks, block.id, (list, i) => list.map((item, j) => (j === i ? turned : item))),

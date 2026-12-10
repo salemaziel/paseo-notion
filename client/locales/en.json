@@ -8,6 +8,7 @@
   "loading": "Loading",
   "saveFailed": "Couldn't save to Notion: {{message}}",
   "cannotMove": "Blocks with nested blocks can't be moved or turned into another type",
+  "cannotMoveIcon": "Callouts with an uploaded icon can't be moved, because Notion's link to the icon expires",
   "todo": "To-do",
   "linkedPage": "Linked page",
   "unsupportedBlock": "The Notion API doesn't return this block's content.",
