@@ -1,5 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { openExternalUrl, type PluginWorkspacePanelProps, useTabState, useTranslation } from "@getpaseo/plugin/client";
+import { type PluginWorkspacePanelProps, useTabState, useTranslation } from "@getpaseo/plugin/client";
+import { openLink } from "./link";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { Fragment, type ReactNode, useCallback, useEffect, useState } from "react";
@@ -273,7 +274,7 @@ function Toolbar({
         name="ExternalLink"
         label={t("openInNotion")}
         disabled={!url}
-        onPress={() => url && void openExternalUrl(url)}
+        onPress={() => url && openLink(url)}
       />
     </View>
   );

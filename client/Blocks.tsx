@@ -1,5 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { openExternalUrl, useTranslation } from "@getpaseo/plugin/client";
+import { useTranslation } from "@getpaseo/plugin/client";
+import { openLink } from "./link";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, type StyleProp, StyleSheet, Text, TextInput, type TextStyle, View, type ViewStyle } from "react-native";
@@ -346,7 +347,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
       const name = value.name || plain(value.caption) || decodeURIComponent(url?.split("?")[0].split("/").pop() ?? block.type);
       return url ? (
         <View style={run}>
-          <LinkRow icon={icons[block.type]} label={name} onPress={() => void openExternalUrl(url)} />
+          <LinkRow icon={icons[block.type]} label={name} onPress={() => openLink(url)} />
         </View>
       ) : null;
     }
@@ -736,7 +737,7 @@ function linkAction(item: RichTextItem, ctx: RenderContext): (() => void) | unde
   const href = item.href;
   if (!href) return undefined;
   const id = notionIdFromUrl(href);
-  return id ? () => ctx.open(id) : () => void openExternalUrl(href);
+  return id ? () => ctx.open(id) : () => openLink(href);
 }
 
 function spanStyle(item: RichTextItem, theme: PluginTheme, link: boolean): TextStyle {
@@ -979,7 +980,7 @@ function LinkCard({ url, caption }: { url: string; caption?: RichTextItem[] }) {
   return (
     <HoverPressable
       colors={c}
-      onPress={() => (id ? ctx.open(id) : void openExternalUrl(url))}
+      onPress={() => (id ? ctx.open(id) : openLink(url))}
       accessibilityRole="link"
       accessibilityLabel={url}
       style={{
