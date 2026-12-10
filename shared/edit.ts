@@ -274,6 +274,7 @@ interface Segment {
  */
 export function fromMarkdown(markdown: string, old: readonly RichItem[]): RichItem[] {
   const segments: Segment[] = [];
+  const used = new Set<RichItem>();
   const marks: Record<Mark, boolean> = { bold: false, italic: false, strikethrough: false };
   const push = (text: string, url: string | null, code = false, source?: RichItem) => {
     const last = segments[segments.length - 1];
@@ -315,8 +316,11 @@ export function fromMarkdown(markdown: string, old: readonly RichItem[]): RichIt
         continue;
       }
       const token = TOKEN.exec(rest);
-      const source = token && old.find((item) => item.type !== "text" && item.plain_text === token[1]);
+      // Same-named mentions take the old ones in order, so each keeps its own target.
+      const named = token ? old.filter((item) => item.type !== "text" && item.plain_text === token[1]) : [];
+      const source = named.find((item) => !used.has(item)) ?? named[0];
       if (token && source) {
+        used.add(source);
         push(source.plain_text, url, false, source);
         i += token[0].length;
         continue;

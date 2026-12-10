@@ -113,6 +113,15 @@ test("fromMarkdown reads hand-typed syntax and keeps color on text that was not 
   assert.deepEqual(full(fromMarkdown("2 * 3 ** @[nobody] `", [])), [["text", "2 * 3 ** @[nobody] `", "", ""]]);
 });
 
+test("fromMarkdown keeps each same-named mention pointing at its own page", () => {
+  const to = (id) => ({ ...mention("Notes"), mention: { type: "page", page: { id } } });
+  const items = [to("p1"), text(" and "), to("p2")];
+  const ids = (next) => next.filter((i) => i.type === "mention").map((i) => i.mention.page.id);
+  assert.deepEqual(ids(fromMarkdown(toMarkdown(items), items)), ["p1", "p2"]);
+  // Editing the text between them still leaves the second mention on p2.
+  assert.deepEqual(ids(fromMarkdown("@[Notes] or @[Notes]", items)), ["p1", "p2"]);
+});
+
 const { blockPrefix, locate } = await import("./edit.ts");
 
 test("blockPrefix reads Notion's Markdown block shortcuts and locate finds a nested block", () => {
