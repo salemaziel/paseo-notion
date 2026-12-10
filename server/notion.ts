@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BlockChange, DatabaseCell, NotionDatabase, NotionNode, NotionPage, PropertyValue } from "../shared/notion";
 import { linkParents } from "../shared/tree";
+import { forgetBuckets, pause, take } from "./limit";
 
 // Notion API objects are large and loosely typed; this module reads only the fields it names.
 type Json = any;
@@ -16,28 +17,36 @@ const INDEX_STALE_MS = 10 * 60_000;
 // File and image URLs in block payloads are signed for one hour.
 const PAGE_CACHE_MS = 45 * 60_000;
 const PAGE_CACHE_LIMIT = 50;
-// Notion allows about three requests per second on average with short bursts.
-const MAX_CONCURRENT = 6;
+const TIMEOUT_MS = 30_000;
+const RATE_LIMIT_RETRIES = 5;
+const ERROR_RETRIES = 3;
 
-let active = 0;
-const waiting: (() => void)[] = [];
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function withSlot<T>(run: () => Promise<T>): Promise<T> {
-  if (active < MAX_CONCURRENT) active++;
-  else await new Promise<void>((resolve) => waiting.push(resolve));
-  try {
-    return await run();
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  }
+interface RequestOptions {
+  /** Index builds; page loads and edits go before them. */
+  background?: boolean;
+  /** Requests that add content are not repeated after a timeout or a server error, which may have saved them. */
+  once?: boolean;
 }
 
-async function notion(token: string, path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<Json> {
-  return withSlot(async () => {
-    for (let attempt = 0; ; attempt++) {
-      const response = await fetch(API + path, {
+async function notion(
+  token: string,
+  path: string,
+  body?: unknown,
+  method = body === undefined ? "GET" : "POST",
+  { background = false, once = false }: RequestOptions = {},
+): Promise<Json> {
+  const key = hashToken(token);
+  for (let attempt = 0, failures = 0; ; attempt++) {
+    await take(key, background);
+    // The timeout covers the whole exchange, body included.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(API + path, {
         method,
         headers: {
           Authorization: `Bearer ${token}`,
@@ -45,20 +54,45 @@ async function notion(token: string, path: string, body?: unknown, method = body
           "Content-Type": "application/json",
         },
         body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
       });
-      if (response.status === 429 && attempt < 5) {
-        const seconds = Number(response.headers.get("retry-after")) || 1;
-        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+      text = await response.text();
+    } catch (error) {
+      if (!once && failures++ < ERROR_RETRIES) {
+        await sleep(backoff(failures));
         continue;
       }
-      const json = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(`Notion API ${response.status}: ${json.message ?? response.statusText}`);
-      }
-      return json;
+      throw new Error(
+        controller.signal.aborted
+          ? `Notion API did not answer within ${TIMEOUT_MS / 1000} seconds`
+          : `Notion API unreachable: ${(error as Error).message}`,
+      );
+    } finally {
+      clearTimeout(timer);
     }
-  });
+    if (response.status === 429 && attempt < RATE_LIMIT_RETRIES) {
+      pause(key, Number(response.headers.get("retry-after")) || 1);
+      continue;
+    }
+    if (response.status >= 500 && !once && failures++ < ERROR_RETRIES) {
+      await sleep(backoff(failures));
+      continue;
+    }
+    let json: Json = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      // A non-JSON error page; the status line below still says what happened.
+    }
+    if (!response.ok) {
+      throw new Error(`Notion API ${response.status}: ${json.message ?? response.statusText}`);
+    }
+    return json;
+  }
 }
+
+/** Half a second, then one, then two, each with up to a quarter second of jitter. */
+const backoff = (failures: number) => 500 * 2 ** (failures - 1) + Math.random() * 250;
 
 const plain = (text: Json[] | undefined) => (text ?? []).map((part) => part.plain_text).join("");
 
@@ -118,7 +152,7 @@ async function buildIndex(token: string, knownBlockParents: Record<string, strin
   const results: Json[] = [];
   let cursor: string | undefined;
   do {
-    const page = await notion(token, "/search", { page_size: 100, start_cursor: cursor });
+    const page = await notion(token, "/search", { page_size: 100, start_cursor: cursor }, "POST", { background: true });
     results.push(...page.results);
     cursor = page.has_more ? page.next_cursor : undefined;
   } while (cursor);
@@ -143,7 +177,7 @@ async function buildIndex(token: string, knownBlockParents: Record<string, strin
     if (id in blockParents) return blockParents[id];
     let pending = resolving.get(id);
     if (!pending) {
-      pending = notion(token, `/blocks/${id}`)
+      pending = notion(token, `/blocks/${id}`, undefined, "GET", { background: true })
         .then((block) => parentOf(block.parent))
         .then((parent) => (blockParents[id] = parent))
         // An unreadable block leaves its page at the root for this build only.
@@ -193,6 +227,7 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
 export async function forgetOtherWorkspaces(tokens: string[]) {
   const keep = new Set(tokens.map(hashToken));
   for (const tokenHash of indexes.keys()) if (!keep.has(tokenHash)) indexes.delete(tokenHash);
+  forgetBuckets(keep);
   // shortcut: a build still running for a removed token writes its file afterwards; the next settings change or plugin start deletes it.
   const files = await readdir(CACHE_DIR).catch(() => [] as string[]);
   const stale = files.filter((file) => /^index(-[0-9a-f]{16})?\.json$/.test(file) && !keep.has(file.slice(6, 22)));
@@ -384,6 +419,7 @@ export async function editPage(token: string, pageId: string, change: BlockChang
         `/blocks/${change.parentId}/children`,
         { children: [{ object: "block", type, [type]: value }], position },
         "PATCH",
+        { once: true },
       );
       // Created first, so a failure here leaves a duplicate instead of losing the text.
       if (change.removeId) await notion(token, `/blocks/${change.removeId}`, undefined, "DELETE");
