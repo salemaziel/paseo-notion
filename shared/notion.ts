@@ -14,6 +14,9 @@ export const connection = defineSettings({
   },
 });
 
+// Notion IDs, dashed or not; checked because they go into request paths.
+const notionId = z.string().regex(/^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i);
+
 /** A workspace's token hash; null means the first token. A hash whose token was removed is rejected. */
 const space = z.string().nullable();
 
@@ -69,7 +72,7 @@ export const indexRpc = defineRpc({
 
 export const pageRpc = defineRpc({
   name: "notion.page",
-  input: z.object({ space, id: z.string() }),
+  input: z.object({ space, id: notionId }),
   output: z.object({
     id: z.string(),
     title: z.string(),
@@ -104,8 +107,6 @@ export const databaseRpc = defineRpc({
 });
 export type NotionDatabase = z.infer<typeof databaseRpc.output>;
 
-// Notion IDs, dashed or not; checked because they go into request paths.
-const notionId = z.string().regex(/^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i);
 const annotations = z.object({
   bold: z.boolean(),
   italic: z.boolean(),
