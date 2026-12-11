@@ -16,7 +16,7 @@ export default function contribute(client: PluginClientContext) {
       Component: createExplorer({
         openPage(workspaceId, spot) {
           navigate(workspaceId, spot);
-          client.openPanel("page", { workspaceId, location: "workspace" });
+          client.workspaceLayout(workspaceId).open({ panelId: "page" });
         },
         openSettings,
       }),
@@ -35,7 +35,9 @@ export default function contribute(client: PluginClientContext) {
       icon: "NotebookText",
       keywords: ["notion", "노션"],
       context: "workspace",
-      onSelect: ({ openPanel }) => openPanel("tree", { location: "explorer" }),
+      onSelect: ({ workspaceLayout }) => {
+        workspaceLayout.open({ panelId: "tree" }, { placement: { type: "explorer" } });
+      },
     }),
   ];
   return () => removers.forEach((remove) => remove());
