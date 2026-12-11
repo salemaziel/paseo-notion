@@ -20,7 +20,7 @@ Notion's editor shortcuts work while a block is being edited:
 
 Typing `/` opens a menu of block types, filtered by English or Korean block names (`/todo`, `/heading2`, `/제목2`); Up, Down, and Enter or a press choose one. In an empty block the choice changes that block, and after text it adds a block below.
 
-Edits show on the page at once and reach Notion one after another in the background, so a burst of new lines takes a few seconds to arrive. A change Notion rejects stays on the page, and the toolbar shows how many are unsaved with a Try again button. While changes are unsaved or still being sent, Paseo asks before closing the tab. Refresh asks for a second press before it drops unsaved changes, and opening another page in the same tab drops them without asking.
+Edits show on the page at once and reach Notion one after another in the background, so a burst of new lines takes a few seconds to arrive. A change Notion rejects stays on the page, and the toolbar shows how many are unsaved with a Try again button. Opening another page doesn't drop them: changes still being sent finish in the background, and unsaved ones are still there with Try again when you come back. While any page the tab has shown has changes unsaved or still being sent, Paseo asks before closing the tab. Refresh asks for a second press before it drops a page's unsaved changes.
 
 Paseo takes Cmd+B, Cmd+E, Cmd+K, and Cmd+Shift+Up/Down for its own commands before a plugin sees them, so those use Ctrl here. Notion's API cannot move a block or change its type, so both make a new block and delete the old one: comments on the block are lost, and a block that has child blocks stays as it is.
 

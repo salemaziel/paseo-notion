@@ -13,6 +13,7 @@ import {
 } from "../shared/notion";
 import { childrenByParent } from "../shared/tree";
 import { messages } from "./messages";
+import { pendingSession } from "./session";
 
 const indexKey = (space: string | null) => ["notion", "index", space];
 const NO_NODES: NotionNode[] = [];
@@ -96,8 +97,11 @@ export const pageKey = (space: string | null, id: string) => ["notion", "page", 
 
 export function useNotionPage(space: string | null, id: string) {
   const load = useRpc(pageRpc);
+  // A page left with changes not yet saved shows them again instead of reloading over them.
+  const kept = pendingSession(space, id);
   return useQuery({ queryKey: pageKey(space, id), queryFn: () => load({ space, id }),
-    staleTime: 30_000,
+    staleTime: kept ? Infinity : 30_000,
+    initialData: () => kept?.data,
     // Edits live in this data under local block IDs; a reload behind the user's back would close the block being typed in.
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,

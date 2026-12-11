@@ -16,6 +16,7 @@ import { useEditor } from "./editor";
 import { SANS } from "./look";
 import { messages } from "./messages";
 import { HoverPressable, IconButton, NodeIcon, Notice, useValueText } from "./parts";
+import { sessionKey, useAnyPending } from "./session";
 import { goBack, navigate, restore, usePlace } from "./store";
 import { hasTextSelection } from "./web";
 
@@ -44,6 +45,17 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
   const refreshIndex = useRefreshIndex(space);
   const node = id ? byId.get(id) : undefined;
   const { t } = useTranslation(messages);
+
+  // Unsaved changes stay with each page this tab has shown, so closing the tab with any asks first.
+  const shown = useRef(new Set<string>());
+  useEffect(() => {
+    if (id) shown.current.add(sessionKey(space, id));
+  }, [space, id]);
+  const modified = useAnyPending(shown.current);
+  useEffect(() => {
+    tab.setModified(modified);
+  }, [modified, tab.setModified]);
+  useEffect(() => () => tab.setModified(false), [tab.setModified]);
 
   useEffect(() => {
     if (!place && saved.id) restore(workspaceId, { space: saved.space, id: saved.id });
@@ -124,7 +136,6 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
           top={top}
           open={open}
           lookup={lookup}
-          setModified={tab.setModified}
           renderToolbar={(url, refresh, refreshing, unsaved) => (
             <Toolbar
               colors={colors}
@@ -154,7 +165,6 @@ function PageView({
   top,
   open,
   lookup,
-  setModified,
   renderToolbar,
 }: {
   id: string;
@@ -166,8 +176,6 @@ function PageView({
   top: number;
   open(id: string): void;
   lookup(id: string): NotionNode | undefined;
-  /** The tab's `setModified`: Paseo asks before closing a modified tab. */
-  setModified(modified: boolean): void;
   renderToolbar(url: string | undefined, refresh: () => void, refreshing: boolean, unsaved: Unsaved): ReactNode;
 }) {
   const colors = theme.colors;
@@ -175,12 +183,6 @@ function PageView({
   const editor = useEditor(space, id);
   const { t } = useTranslation(messages);
   const toast = useToast();
-  // Unsaved changes live only in this view, so closing the tab with any asks first.
-  const dirty = editor.unsaved > 0 || editor.saving > 0;
-  useEffect(() => {
-    setModified(dirty);
-  }, [dirty, setModified]);
-  useEffect(() => () => setModified(false), [setModified]);
   // A reload shows what Notion has and drops unsaved changes, so with any it takes a second press.
   const refreshArmedUntil = useRef(0);
   const refresh = () => {

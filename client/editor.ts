@@ -1,7 +1,7 @@
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import {
   EDITABLE_TYPES,
   type EditableType,
@@ -17,6 +17,7 @@ import { type BlockChange, type BlockIcon, editRpc, type NotionPage } from "../s
 import { messages } from "./messages";
 import type { Block } from "./Blocks";
 import { pageKey } from "./data";
+import { getSession, sessionsChanged, type Unsaved, useSessions } from "./session";
 
 export interface BlockEditor {
   /** The block whose text is open in an input. */
@@ -43,10 +44,6 @@ export interface BlockEditor {
   /** Forgets unsaved changes, for a reload that shows what Notion has. */
   discard(): void;
 }
-
-type Unsaved =
-  | { op: "create"; id: string; remove: boolean }
-  | { op: "other"; change: BlockChange; done?: (block: Block | null) => void };
 
 export type BlockAction = "indent" | "outdent" | "up" | "down" | "duplicate" | "check" | "previous" | "next";
 
@@ -96,43 +93,43 @@ export function useEditor(space: string | null, id: string): BlockEditor {
   const toast = useToast();
   const { t } = useTranslation(messages);
   const [editing, setEditing] = useState<string | null>(null);
-  // One edit at a time, so a later save never lands before an earlier one.
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
-  // The page shows every change at once under IDs that never change; Notion's IDs for blocks made or remade here are looked up when a request leaves.
-  const alias = useRef(new Map<string, string>());
+  // The queue, Notion's IDs for blocks made here and unsaved changes stay with the page, not this view.
+  const session = getSession(space, id);
+  useSessions();
   const [epoch, setEpoch] = useState(0);
   const key = pageKey(space, id);
   const page = () => client.getQueryData<NotionPage>(key);
 
-  const setBlocks = (change: (blocks: Block[]) => Block[]) =>
-    client.setQueryData<NotionPage>(key, (data) => data && { ...data, blocks: change(data.blocks as Block[]) });
+  // The session keeps a copy so the edits survive the cache dropping the page while it is not shown.
+  const setPage = (change: (data: NotionPage) => NotionPage) => {
+    session.data = client.setQueryData<NotionPage>(key, (data) => data && change(data));
+  };
+  const setBlocks = (change: (blocks: Block[]) => Block[]) => setPage((data) => ({ ...data, blocks: change(data.blocks as Block[]) }));
   // Keeps the children loaded now; `block` can be an older render's copy.
   const replace = (block: Block) =>
     setBlocks((blocks) =>
       editSiblings(blocks, block.id, (list, i) => list.map((item, j) => (j === i ? { ...block, children: item.children } : item))),
     );
-  // Changes Notion has not saved stay on the page and wait here for `retry`; a refetch would wipe them.
-  const unsaved = useRef<Unsaved[]>([]);
-  const [unsavedCount, setUnsavedCount] = useState(0);
-  const [saving, setSaving] = useState(0);
+  // Changes Notion has not saved stay on the page and wait for `retry`; a refetch would wipe them.
   const keep = (entry: Unsaved) => {
-    unsaved.current.push(entry);
-    setUnsavedCount(unsaved.current.length);
+    session.unsaved.push(entry);
+    sessionsChanged();
   };
   // A block made here whose insert has not reached Notion has no Notion ID to send yet.
-  const unresolved = (value: unknown) => typeof value === "string" && value.startsWith("local-") && !alias.current.has(value);
+  const unresolved = (value: unknown) => typeof value === "string" && value.startsWith("local-") && !session.alias.has(value);
 
   const send = (change: BlockChange, done?: (block: Block | null) => void, entry: Unsaved = { op: "other", change, done }) => {
     const pageId = page()?.id;
     if (!pageId) return;
-    setSaving((count) => count + 1);
-    queue.current = queue.current.then(() => {
+    session.saving += 1;
+    sessionsChanged();
+    session.queue = session.queue.then(() => {
       // Waits with the block it depends on instead of failing on a local ID.
       if (ID_FIELDS.some((name) => unresolved((change as Record<string, unknown>)[name]))) return keep(entry);
       const sent = Object.fromEntries(
         Object.entries(change).map(([name, value]) => [
           name,
-          ID_FIELDS.includes(name) ? (alias.current.get(value as string) ?? value) : value,
+          ID_FIELDS.includes(name) ? (session.alias.get(value as string) ?? value) : value,
         ]),
       ) as BlockChange;
       return edit({ space, pageId, change: sent }).then(
@@ -142,7 +139,10 @@ export function useEditor(space: string | null, id: string): BlockEditor {
           keep(entry);
         },
       );
-    }).finally(() => setSaving((count) => count - 1));
+    }).finally(() => {
+      session.saving -= 1;
+      sessionsChanged();
+    });
   };
 
   // Sends a block the page already shows. With `remove`, the new block stands in for the one Notion has
@@ -167,11 +167,11 @@ export function useEditor(space: string | null, id: string): BlockEditor {
         props,
       },
       (created) => {
-        if (created) alias.current.set(block.id, created.id);
+        if (created) session.alias.set(block.id, created.id);
         // A later move that saved supersedes an earlier one that did not.
-        const before = unsaved.current.length;
-        unsaved.current = unsaved.current.filter((entry) => entry.op !== "create" || entry.id !== block.id);
-        if (unsaved.current.length !== before) setUnsavedCount(unsaved.current.length);
+        const before = session.unsaved.length;
+        session.unsaved = session.unsaved.filter((entry) => entry.op !== "create" || entry.id !== block.id);
+        if (session.unsaved.length !== before) sessionsChanged();
       },
       { op: "create", id: block.id, remove },
     );
@@ -179,9 +179,9 @@ export function useEditor(space: string | null, id: string): BlockEditor {
 
   // Sends what the page shows now for each unsaved change, so nothing older overwrites a later edit.
   const retry = () => {
-    const entries = unsaved.current;
-    unsaved.current = [];
-    setUnsavedCount(0);
+    const entries = session.unsaved;
+    session.unsaved = [];
+    sessionsChanged();
     const blocks = (page()?.blocks ?? []) as Block[];
     const find = (blockId: string) => {
       const at = locate(blocks, blockId);
@@ -228,8 +228,8 @@ export function useEditor(space: string | null, id: string): BlockEditor {
     }
   };
   const discard = () => {
-    unsaved.current = [];
-    setUnsavedCount(0);
+    session.unsaved = [];
+    sessionsChanged();
   };
   const withText = (block: Block, richText: RichItem[], type = block.type): Block => {
     const value = block[block.type] ?? {};
@@ -324,8 +324,8 @@ export function useEditor(space: string | null, id: string): BlockEditor {
       return false;
     },
     epoch,
-    unsaved: unsavedCount,
-    saving,
+    unsaved: session.unsaved.length,
+    saving: session.saving,
     retry,
     discard,
     editing,
@@ -371,18 +371,18 @@ export function useEditor(space: string | null, id: string): BlockEditor {
       );
       setEditing(previous);
       // A block whose insert failed never reached Notion, so its unsaved changes go with it.
-      if (unresolved(block.id) && unsaved.current.some((entry) => entry.op === "create" && entry.id === block.id)) {
-        unsaved.current = unsaved.current.filter((entry) =>
+      if (unresolved(block.id) && session.unsaved.some((entry) => entry.op === "create" && entry.id === block.id)) {
+        session.unsaved = session.unsaved.filter((entry) =>
           entry.op === "create" ? entry.id !== block.id : !ID_FIELDS.some((name) => (entry.change as Record<string, unknown>)[name] === block.id),
         );
-        setUnsavedCount(unsaved.current.length);
+        sessionsChanged();
         return;
       }
       send({ op: "delete", blockId: block.id });
     },
     rename(richText) {
       const title = plainText(richText);
-      client.setQueryData<NotionPage>(key, (data) => data && { ...data, title, titleRich: richText });
+      setPage((data) => ({ ...data, title, titleRich: richText }));
       // The daemon renamed its tree node; the Explorer and breadcrumbs reload it.
       send(
         { op: "title", title, richText: richTextRequest(richText) },
