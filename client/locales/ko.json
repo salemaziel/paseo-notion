@@ -7,6 +7,7 @@
   "retry": "다시 시도",
   "loading": "불러오는 중",
   "saveFailed": "노션에 저장하지 못했습니다: {{message}}",
+  "unsaved_other": "저장되지 않은 변경 {{count}}개",
   "cannotMove": "하위 블록이 있는 블록은 옮기거나 바꿀 수 없습니다",
   "cannotMoveIcon": "업로드한 아이콘이 있는 콜아웃은 옮길 수 없습니다. 노션의 아이콘 링크가 만료되기 때문입니다",
   "todo": "할 일",

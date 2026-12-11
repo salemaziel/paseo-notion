@@ -35,7 +35,16 @@ export interface BlockEditor {
   act(block: Block, action: BlockAction, richText: RichItem[]): boolean;
   /** Goes up with each move or type change; inputs take it as their key so they open again on the changed block. */
   epoch: number;
+  /** Changes Notion has not saved; they stay on the page until `retry` sends them or `discard` drops them. */
+  unsaved: number;
+  retry(): void;
+  /** Forgets unsaved changes, for a reload that shows what Notion has. */
+  discard(): void;
 }
+
+type Unsaved =
+  | { op: "create"; id: string; remove: boolean }
+  | { op: "other"; change: BlockChange; done?: (block: Block | null) => void };
 
 export type BlockAction = "indent" | "outdent" | "up" | "down" | "duplicate" | "check" | "previous" | "next";
 
@@ -100,10 +109,22 @@ export function useEditor(space: string | null, id: string): BlockEditor {
     setBlocks((blocks) =>
       editSiblings(blocks, block.id, (list, i) => list.map((item, j) => (j === i ? { ...block, children: item.children } : item))),
     );
-  const send = (change: BlockChange, done?: (block: Block | null) => void) => {
+  // Changes Notion has not saved stay on the page and wait here for `retry`; a refetch would wipe them.
+  const unsaved = useRef<Unsaved[]>([]);
+  const [unsavedCount, setUnsavedCount] = useState(0);
+  const keep = (entry: Unsaved) => {
+    unsaved.current.push(entry);
+    setUnsavedCount(unsaved.current.length);
+  };
+  // A block made here whose insert has not reached Notion has no Notion ID to send yet.
+  const unresolved = (value: unknown) => typeof value === "string" && value.startsWith("local-") && !alias.current.has(value);
+
+  const send = (change: BlockChange, done?: (block: Block | null) => void, entry: Unsaved = { op: "other", change, done }) => {
     const pageId = page()?.id;
     if (!pageId) return;
     queue.current = queue.current.then(() => {
+      // Waits with the block it depends on instead of failing on a local ID.
+      if (ID_FIELDS.some((name) => unresolved((change as Record<string, unknown>)[name]))) return keep(entry);
       const sent = Object.fromEntries(
         Object.entries(change).map(([name, value]) => [
           name,
@@ -114,9 +135,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
         ({ block }) => done?.(block as Block | null),
         (error: unknown) => {
           toast.error(t("saveFailed", { message: (error as Error).message }));
-          setEditing(null);
-          // Shows what Notion actually has instead of the failed change.
-          void client.invalidateQueries({ queryKey: key });
+          keep(entry);
         },
       );
     });
@@ -143,8 +162,70 @@ export function useEditor(space: string | null, id: string): BlockEditor {
         removeId: remove ? block.id : undefined,
         props,
       },
-      (created) => created && alias.current.set(block.id, created.id),
+      (created) => {
+        if (created) alias.current.set(block.id, created.id);
+        // A later move that saved supersedes an earlier one that did not.
+        const before = unsaved.current.length;
+        unsaved.current = unsaved.current.filter((entry) => entry.op !== "create" || entry.id !== block.id);
+        if (unsaved.current.length !== before) setUnsavedCount(unsaved.current.length);
+      },
+      { op: "create", id: block.id, remove },
     );
+  };
+
+  // Sends what the page shows now for each unsaved change, so nothing older overwrites a later edit.
+  const retry = () => {
+    const entries = unsaved.current;
+    unsaved.current = [];
+    setUnsavedCount(0);
+    const blocks = (page()?.blocks ?? []) as Block[];
+    const find = (blockId: string) => {
+      const at = locate(blocks, blockId);
+      return at ? at.list[at.index] : undefined;
+    };
+    // Each block goes where the page shows it now, after the block above it or first in its parent.
+    const creates = new Map<string, boolean>();
+    for (const entry of entries) if (entry.op === "create") creates.set(entry.id, creates.get(entry.id) || entry.remove);
+    const made = new Set<string>();
+    for (const [blockId, remove] of creates) {
+      const at = locate(blocks, blockId);
+      const block = at?.list[at.index];
+      const parentId = block && parentOf(block);
+      if (!at || !block || !parentId) continue;
+      const above = at.list[at.index - 1];
+      made.add(blockId);
+      // Nothing to replace in Notion when the block never reached it.
+      create(block, above ? { parentId, afterId: above.id } : { parentId, atStart: true }, remove && !unresolved(blockId));
+    }
+    const sent = new Set<string>();
+    for (const entry of entries) {
+      if (entry.op === "create") continue;
+      const { change, done } = entry;
+      if (change.op === "text" || change.op === "check") {
+        const block = find(change.blockId);
+        if (!block || made.has(block.id) || sent.has(change.op + block.id)) continue;
+        sent.add(change.op + block.id);
+        send(
+          change.op === "text"
+            ? { op: "text", blockId: block.id, type: block.type as EditableType, richText: richTextRequest(block[block.type]?.rich_text ?? []) }
+            : { op: "check", blockId: block.id, checked: !!block.to_do?.checked },
+          done,
+        );
+      } else if (change.op === "title") {
+        const current = page();
+        if (!current || sent.has("title")) continue;
+        sent.add("title");
+        send({ op: "title", title: current.title, richText: richTextRequest(current.titleRich as RichItem[]) }, done);
+      } else if (change.op === "delete") {
+        // A block deleted before it ever reached Notion needs no request.
+        if (unresolved(change.blockId) && !made.has(change.blockId)) continue;
+        send(change, done);
+      }
+    }
+  };
+  const discard = () => {
+    unsaved.current = [];
+    setUnsavedCount(0);
   };
   const withText = (block: Block, richText: RichItem[], type = block.type): Block => {
     const value = block[block.type] ?? {};
@@ -239,6 +320,9 @@ export function useEditor(space: string | null, id: string): BlockEditor {
       return false;
     },
     epoch,
+    unsaved: unsavedCount,
+    retry,
+    discard,
     editing,
     start: setEditing,
     stop: (blockId) => setEditing((current) => (current === blockId ? null : current)),
@@ -281,6 +365,14 @@ export function useEditor(space: string | null, id: string): BlockEditor {
         }),
       );
       setEditing(previous);
+      // A block whose insert failed never reached Notion, so its unsaved changes go with it.
+      if (unresolved(block.id) && unsaved.current.some((entry) => entry.op === "create" && entry.id === block.id)) {
+        unsaved.current = unsaved.current.filter((entry) =>
+          entry.op === "create" ? entry.id !== block.id : !ID_FIELDS.some((name) => (entry.change as Record<string, unknown>)[name] === block.id),
+        );
+        setUnsavedCount(unsaved.current.length);
+        return;
+      }
       send({ op: "delete", blockId: block.id });
     },
     rename(richText) {

@@ -21,6 +21,7 @@ import { hasTextSelection } from "./web";
 
 const tabSchema = z.object({ id: z.string().nullable(), space: z.string().nullable().default(null) });
 type Colors = PluginTheme["colors"];
+type Unsaved = { count: number; retry(): void };
 
 export interface PageActions {
   openSettings(): void;
@@ -123,7 +124,7 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
           top={top}
           open={open}
           lookup={lookup}
-          renderToolbar={(url, refresh, refreshing) => (
+          renderToolbar={(url, refresh, refreshing, unsaved) => (
             <Toolbar
               colors={colors}
               workspaceId={workspaceId}
@@ -133,6 +134,7 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
               open={open}
               onRefresh={refresh}
               refreshing={refreshing}
+              unsaved={unsaved}
             />
           )}
         />
@@ -162,7 +164,7 @@ function PageView({
   top: number;
   open(id: string): void;
   lookup(id: string): NotionNode | undefined;
-  renderToolbar(url: string | undefined, refresh: () => void, refreshing: boolean): ReactNode;
+  renderToolbar(url: string | undefined, refresh: () => void, refreshing: boolean, unsaved: Unsaved): ReactNode;
 }) {
   const colors = theme.colors;
   const page = useNotionPage(space, id);
@@ -189,7 +191,16 @@ function PageView({
   })();
   return (
     <>
-      {renderToolbar(page.data?.url, () => void page.refetch(), page.isFetching && !page.isPending)}
+      {renderToolbar(
+        page.data?.url,
+        () => {
+          // A reload shows what Notion has, so changes it never saved are dropped.
+          editor.discard();
+          void page.refetch();
+        },
+        page.isFetching && !page.isPending,
+        { count: editor.unsaved, retry: editor.retry },
+      )}
       <ScrollView style={{ flex: 1 }} contentContainerStyle={[column, { paddingTop: top, paddingBottom: 64, flexGrow: 1 }]}>
         <Header
           colors={colors}
@@ -214,6 +225,7 @@ function Toolbar({
   open,
   onRefresh,
   refreshing,
+  unsaved,
 }: {
   colors: Colors;
   workspaceId: string;
@@ -223,6 +235,8 @@ function Toolbar({
   open(id: string): void;
   onRefresh(): void;
   refreshing: boolean;
+  /** Absent on database pages, which are read-only. */
+  unsaved?: Unsaved;
 }) {
   const { t } = useTranslation(messages);
   return (
@@ -268,6 +282,17 @@ function Toolbar({
           </Fragment>
         ))}
       </ScrollView>
+      {unsaved?.count ? (
+        <HoverPressable
+          colors={colors}
+          onPress={unsaved.retry}
+          accessibilityLabel={`${t("unsaved", { count: unsaved.count })}, ${t("retry")}`}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, height: 26, borderRadius: 6 }}
+        >
+          <Text style={{ fontSize: 13, color: colors.statusDanger }}>{t("unsaved", { count: unsaved.count })}</Text>
+          <Text style={{ fontSize: 13, color: colors.foreground }}>{t("retry")}</Text>
+        </HoverPressable>
+      ) : null}
       <IconButton colors={colors} name="RotateCw" label={t("refresh")} busy={refreshing} onPress={onRefresh} />
       <IconButton
         colors={colors}
