@@ -1,9 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginWorkspacePanelProps, useTabState, useTranslation } from "@getpaseo/plugin/client";
 import { openLink } from "./link";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { Fragment, type ReactNode, useCallback, useEffect, useState } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
 import type { RichItem } from "../shared/edit";
@@ -124,6 +124,7 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
           top={top}
           open={open}
           lookup={lookup}
+          setModified={tab.setModified}
           renderToolbar={(url, refresh, refreshing, unsaved) => (
             <Toolbar
               colors={colors}
@@ -153,6 +154,7 @@ function PageView({
   top,
   open,
   lookup,
+  setModified,
   renderToolbar,
 }: {
   id: string;
@@ -164,12 +166,33 @@ function PageView({
   top: number;
   open(id: string): void;
   lookup(id: string): NotionNode | undefined;
+  /** The tab's `setModified`: Paseo asks before closing a modified tab. */
+  setModified(modified: boolean): void;
   renderToolbar(url: string | undefined, refresh: () => void, refreshing: boolean, unsaved: Unsaved): ReactNode;
 }) {
   const colors = theme.colors;
   const page = useNotionPage(space, id);
   const editor = useEditor(space, id);
   const { t } = useTranslation(messages);
+  const toast = useToast();
+  // Unsaved changes live only in this view, so closing the tab with any asks first.
+  const dirty = editor.unsaved > 0 || editor.saving > 0;
+  useEffect(() => {
+    setModified(dirty);
+  }, [dirty, setModified]);
+  useEffect(() => () => setModified(false), [setModified]);
+  // A reload shows what Notion has and drops unsaved changes, so with any it takes a second press.
+  const refreshArmedUntil = useRef(0);
+  const refresh = () => {
+    if (editor.unsaved > 0 && Date.now() > refreshArmedUntil.current) {
+      refreshArmedUntil.current = Date.now() + 5_000;
+      toast.show(t("refreshDiscards", { count: editor.unsaved }), { variant: "warning" });
+      return;
+    }
+    refreshArmedUntil.current = 0;
+    editor.discard();
+    void page.refetch();
+  };
   const body = (() => {
     if (page.isPending) return <Notice colors={colors} busy title={t("loadingPage")} />;
     if (page.isError) {
@@ -193,11 +216,7 @@ function PageView({
     <>
       {renderToolbar(
         page.data?.url,
-        () => {
-          // A reload shows what Notion has, so changes it never saved are dropped.
-          editor.discard();
-          void page.refetch();
-        },
+        refresh,
         page.isFetching && !page.isPending,
         { count: editor.unsaved, retry: editor.retry },
       )}

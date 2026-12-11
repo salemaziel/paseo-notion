@@ -9,6 +9,8 @@
   "saveFailed": "Couldn't save to Notion: {{message}}",
   "unsaved_one": "{{count}} unsaved change",
   "unsaved_other": "{{count}} unsaved changes",
+  "refreshDiscards_one": "Press refresh again to drop {{count}} unsaved change",
+  "refreshDiscards_other": "Press refresh again to drop {{count}} unsaved changes",
   "cannotMove": "Blocks with nested blocks can't be moved or turned into another type",
   "cannotMoveIcon": "Callouts with an uploaded icon can't be moved, because Notion's link to the icon expires",
   "todo": "To-do",

@@ -10,6 +10,7 @@ import {
   verifyToken,
 } from "./server/notion";
 import { pickToken } from "./server/token";
+import { legacyConnection } from "./server/legacyConnection";
 import { createTokenStore } from "./server/tokenStore";
 import {
   addTokenRpc,
@@ -24,7 +25,26 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   const store = createTokenStore(undefined, hashToken);
-  const tokens = () => store.list();
+  // Tokens saved by earlier versions move into the store before any request reads it.
+  const legacy = server.registerSettings(
+    legacyConnection(async (found) => {
+      for (const token of found) await store.add(token);
+    }),
+  );
+  const imported = legacy.read().then(
+    (state) => {
+      if (state.status === "invalid") console.error("Moving old Notion tokens failed:", state.error);
+      return state.status === "ready";
+    },
+    (error) => {
+      console.error("Moving old Notion tokens failed", error);
+      return false;
+    },
+  );
+  const tokens = async () => {
+    await imported;
+    return store.list();
+  };
   const tokenFor = async (space: string | null) => pickToken(await tokens(), space, hashToken);
   // A removed workspace's request must never run under another workspace's token.
   const missing = (space: string | null) =>
@@ -83,7 +103,11 @@ export default function contribute(server: PluginServerContext) {
     return editPage(token, pageId, change);
   });
 
-  // Unreadable storage must not wipe every cached tree.
-  tokens().then(forgetOtherWorkspaces).catch((error) => console.error("Removing old Notion trees failed", error));
+  // Unreadable storage, or old tokens that failed to move, must not wipe every cached tree.
+  imported
+    .then(async (ok) => {
+      if (ok) await forgetOtherWorkspaces(await store.list());
+    })
+    .catch((error) => console.error("Removing old Notion trees failed", error));
   return () => {};
 }

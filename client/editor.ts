@@ -37,6 +37,8 @@ export interface BlockEditor {
   epoch: number;
   /** Changes Notion has not saved; they stay on the page until `retry` sends them or `discard` drops them. */
   unsaved: number;
+  /** Changes sent or waiting their turn to be sent. */
+  saving: number;
   retry(): void;
   /** Forgets unsaved changes, for a reload that shows what Notion has. */
   discard(): void;
@@ -112,6 +114,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
   // Changes Notion has not saved stay on the page and wait here for `retry`; a refetch would wipe them.
   const unsaved = useRef<Unsaved[]>([]);
   const [unsavedCount, setUnsavedCount] = useState(0);
+  const [saving, setSaving] = useState(0);
   const keep = (entry: Unsaved) => {
     unsaved.current.push(entry);
     setUnsavedCount(unsaved.current.length);
@@ -122,6 +125,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
   const send = (change: BlockChange, done?: (block: Block | null) => void, entry: Unsaved = { op: "other", change, done }) => {
     const pageId = page()?.id;
     if (!pageId) return;
+    setSaving((count) => count + 1);
     queue.current = queue.current.then(() => {
       // Waits with the block it depends on instead of failing on a local ID.
       if (ID_FIELDS.some((name) => unresolved((change as Record<string, unknown>)[name]))) return keep(entry);
@@ -138,7 +142,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
           keep(entry);
         },
       );
-    });
+    }).finally(() => setSaving((count) => count - 1));
   };
 
   // Sends a block the page already shows. With `remove`, the new block stands in for the one Notion has
@@ -321,6 +325,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
     },
     epoch,
     unsaved: unsavedCount,
+    saving,
     retry,
     discard,
     editing,

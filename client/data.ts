@@ -17,6 +17,13 @@ import { messages } from "./messages";
 const indexKey = (space: string | null) => ["notion", "index", space];
 const NO_NODES: NotionNode[] = [];
 
+// A loaded page can hold edits Notion has not saved yet; reloading it would drop them, so only pages that failed reload.
+const afterTokenChange = {
+  queryKey: ["notion"],
+  predicate: (query: { queryKey: readonly unknown[]; state: { status: string } }) =>
+    query.queryKey[1] !== "page" || query.state.status === "error",
+};
+
 export function useNotionTokens() {
   const load = useRpc(listTokensRpc);
   return useQuery({
@@ -32,7 +39,7 @@ export function useAddToken() {
   return useMutation({
     mutationFn: (token: string) => run({ token }),
     onSuccess: async (result) => {
-      if (result.status === "added") await client.invalidateQueries({ queryKey: ["notion"] });
+      if (result.status === "added") await client.invalidateQueries(afterTokenChange);
     },
   });
 }
@@ -43,7 +50,7 @@ export function useRemoveToken() {
   return useMutation({
     mutationFn: (id: string) => run({ id }),
     onSuccess: async () => {
-      await client.invalidateQueries({ queryKey: ["notion"] });
+      await client.invalidateQueries(afterTokenChange);
     },
   });
 }
