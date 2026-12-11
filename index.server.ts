@@ -1,19 +1,61 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { describeWorkspace, editPage, getDatabase, forgetOtherWorkspaces, getIndex, getPage, hashToken } from "./server/notion";
+import {
+  describeWorkspace,
+  editPage,
+  forgetOtherWorkspaces,
+  getDatabase,
+  getIndex,
+  getPage,
+  hashToken,
+  verifyToken,
+} from "./server/notion";
 import { pickToken } from "./server/token";
-import { connection, databaseRpc, editRpc, indexRpc, pageRpc, workspacesRpc } from "./shared/notion";
+import { createTokenStore } from "./server/tokenStore";
+import {
+  addTokenRpc,
+  databaseRpc,
+  editRpc,
+  indexRpc,
+  listTokensRpc,
+  pageRpc,
+  removeTokenRpc,
+  workspacesRpc,
+} from "./shared/notion";
 
 export default function contribute(server: PluginServerContext) {
-  const settings = server.registerSettings(connection);
-  const tokensOf = (values: { tokens: string[] }) => values.tokens.map((token) => token.trim()).filter(Boolean);
-  const tokens = async () => {
-    const state = await settings.read();
-    return state.status === "ready" ? tokensOf(state.values) : [];
-  };
+  const store = createTokenStore(undefined, hashToken);
+  const tokens = () => store.list();
   const tokenFor = async (space: string | null) => pickToken(await tokens(), space, hashToken);
   // A removed workspace's request must never run under another workspace's token.
   const missing = (space: string | null) =>
     new Error(space === null ? "No Notion token is set." : "The token for this Notion workspace was removed.");
+
+  server.handle(listTokensRpc, async () =>
+    Promise.all(
+      (await tokens()).map(async (token) => ({
+        ...(await describeWorkspace(token)),
+        lastFour: token.slice(-4),
+      })),
+    ),
+  );
+
+  server.handle(addTokenRpc, async ({ token }) => {
+    const trimmed = token.trim();
+    const id = hashToken(trimmed);
+    if ((await tokens()).some((existing) => hashToken(existing) === id)) {
+      return { status: "duplicate" as const, id };
+    }
+    const info = await verifyToken(trimmed);
+    const result = await store.add(trimmed);
+    if (!result.added) return { status: "duplicate" as const, id: info.id };
+    return { status: "added" as const, token: { ...info, lastFour: trimmed.slice(-4) } };
+  });
+
+  server.handle(removeTokenRpc, async ({ id }) => {
+    const result = await store.remove(id);
+    if (result.removed) await forgetOtherWorkspaces(result.tokens);
+    return { removed: result.removed };
+  });
 
   server.handle(workspacesRpc, async () => Promise.all((await tokens()).map(describeWorkspace)));
 
@@ -41,9 +83,7 @@ export default function contribute(server: PluginServerContext) {
     return editPage(token, pageId, change);
   });
 
-  // Unreadable settings must not wipe every cached tree.
-  const forget = (state: Awaited<ReturnType<typeof settings.read>>) =>
-    state.status === "ready" ? forgetOtherWorkspaces(tokensOf(state.values)) : undefined;
-  settings.read().then(forget).catch((error) => console.error("Removing old Notion trees failed", error));
-  return settings.subscribe(forget);
+  // Unreadable storage must not wipe every cached tree.
+  tokens().then(forgetOtherWorkspaces).catch((error) => console.error("Removing old Notion trees failed", error));
+  return () => {};
 }

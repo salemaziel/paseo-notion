@@ -1,12 +1,52 @@
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { databaseRpc, indexRpc, type NotionNode, pageRpc, workspacesRpc } from "../shared/notion";
+import {
+  addTokenRpc,
+  databaseRpc,
+  indexRpc,
+  listTokensRpc,
+  type NotionNode,
+  pageRpc,
+  removeTokenRpc,
+  workspacesRpc,
+} from "../shared/notion";
 import { childrenByParent } from "../shared/tree";
 import { messages } from "./messages";
 
 const indexKey = (space: string | null) => ["notion", "index", space];
 const NO_NODES: NotionNode[] = [];
+
+export function useNotionTokens() {
+  const load = useRpc(listTokensRpc);
+  return useQuery({
+    queryKey: ["notion", "tokens"],
+    queryFn: () => load({}),
+    staleTime: 60_000,
+  });
+}
+
+export function useAddToken() {
+  const run = useRpc(addTokenRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (token: string) => run({ token }),
+    onSuccess: async (result) => {
+      if (result.status === "added") await client.invalidateQueries({ queryKey: ["notion"] });
+    },
+  });
+}
+
+export function useRemoveToken() {
+  const run = useRpc(removeTokenRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => run({ id }),
+    onSuccess: async () => {
+      await client.invalidateQueries({ queryKey: ["notion"] });
+    },
+  });
+}
 
 export function useWorkspaces() {
   const load = useRpc(workspacesRpc);

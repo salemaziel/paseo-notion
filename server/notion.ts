@@ -124,6 +124,15 @@ const names = new Map<string, string | null>();
 
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 16);
 
+/** Validates a token against Notion's `/users/me` and caches its workspace name. */
+export async function verifyToken(token: string) {
+  const me = await notion(token, "/users/me");
+  const id = hashToken(token);
+  const name = me.bot?.workspace_name || me.name || null;
+  names.set(id, name);
+  return { id, name };
+}
+
 /** The workspace a token belongs to, named as Notion's workspace switcher names it. */
 export async function describeWorkspace(token: string) {
   const id = hashToken(token);

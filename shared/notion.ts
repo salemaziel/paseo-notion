@@ -1,24 +1,41 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { EDITABLE_TYPES } from "./edit";
-
-export const connection = defineSettings({
-  id: "connection",
-  scope: "host",
-  version: 2,
-  // One internal integration token per Notion workspace; the first opens when none was picked.
-  schema: z.object({ tokens: z.array(z.string()).default([]) }),
-  migrate: (values) => {
-    const token = String((values as { token?: unknown }).token ?? "").trim();
-    return { tokens: token ? [token] : [] };
-  },
-});
 
 // Notion IDs, dashed or not; checked because they go into request paths.
 const notionId = z.string().regex(/^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i);
 
 /** A workspace's token hash; null means the first token. A hash whose token was removed is rejected. */
 const space = z.string().nullable();
+
+const tokenSummary = z.object({
+  id: z.string(),
+  name: z.string().nullable(),
+  lastFour: z.string(),
+  error: z.string().optional(),
+});
+export type NotionTokenSummary = z.infer<typeof tokenSummary>;
+
+export const listTokensRpc = defineRpc({
+  name: "notion.tokens.list",
+  input: z.object({}),
+  output: z.array(tokenSummary),
+});
+
+export const addTokenRpc = defineRpc({
+  name: "notion.tokens.add",
+  input: z.object({ token: z.string().trim().min(1) }),
+  output: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("added"), token: tokenSummary }),
+    z.object({ status: z.literal("duplicate"), id: z.string() }),
+  ]),
+});
+
+export const removeTokenRpc = defineRpc({
+  name: "notion.tokens.remove",
+  input: z.object({ id: z.string().min(1) }),
+  output: z.object({ removed: z.boolean() }),
+});
 
 export const workspacesRpc = defineRpc({
   name: "notion.workspaces",
