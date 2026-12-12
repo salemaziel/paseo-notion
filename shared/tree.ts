@@ -38,21 +38,71 @@ export function childrenByParent(nodes: readonly NotionNode[]): Map<string | nul
   return children;
 }
 
+/** `roots` defaults to the top-level pages; groups pass their own, a level down. */
 export function visibleRows(
   children: ReadonlyMap<string | null, readonly NotionNode[]>,
   expanded: ReadonlySet<string>,
+  roots: readonly NotionNode[] = children.get(null) ?? [],
+  rootDepth = 0,
 ): TreeRow[] {
   const rows: TreeRow[] = [];
-  const walk = (parentId: string | null, depth: number) => {
-    for (const node of children.get(parentId) ?? []) {
+  const walk = (nodes: readonly NotionNode[], depth: number) => {
+    for (const node of nodes) {
       const hasChildren = children.has(node.id);
       rows.push({ node, depth, hasChildren });
       // Depth cap guards against a parent cycle in shared data.
-      if (hasChildren && expanded.has(node.id) && depth < 32) walk(node.id, depth + 1);
+      if (hasChildren && expanded.has(node.id) && depth < 32) walk(children.get(node.id) ?? [], depth + 1);
     }
   };
-  walk(null, 0);
+  walk(roots, rootDepth);
   return rows;
+}
+
+/** A group heading in the Explorer; its pages follow it a level down. */
+export interface GroupRow {
+  group: { id: string; name: string };
+  depth: 0;
+  hasChildren: boolean;
+}
+
+export type ExplorerRow = TreeRow | GroupRow;
+
+/** The heading for top-level pages in no group. */
+export const OTHERS_GROUP = "others";
+/** Groups are open unless this key for them is in `expanded`. */
+export const collapsedKey = (groupId: string) => `collapsed:${groupId}`;
+
+/**
+ * Each group's top-level pages under its heading, in the usual title order, then the pages in no group
+ * under `othersName` when `showOthers` is on. A page filed in two groups shows in the first.
+ */
+export function groupedRows(
+  children: ReadonlyMap<string | null, readonly NotionNode[]>,
+  expanded: ReadonlySet<string>,
+  groups: readonly { id: string; name: string; pageIds: readonly string[] }[],
+  showOthers: boolean,
+  othersName: string,
+): ExplorerRow[] {
+  const roots = children.get(null) ?? [];
+  const placed = new Set<string>();
+  const rows: ExplorerRow[] = [];
+  const section = (id: string, name: string, members: readonly NotionNode[]) => {
+    rows.push({ group: { id, name }, depth: 0, hasChildren: members.length > 0 });
+    if (!expanded.has(collapsedKey(id))) rows.push(...visibleRows(children, expanded, members, 1));
+  };
+  for (const group of groups) {
+    const ids = new Set(group.pageIds);
+    const members = roots.filter((node) => ids.has(node.id) && !placed.has(node.id));
+    for (const node of members) placed.add(node.id);
+    section(group.id, group.name, members);
+  }
+  if (showOthers) section(OTHERS_GROUP, othersName, roots.filter((node) => !placed.has(node.id)));
+  return rows;
+}
+
+/** The group whose heading holds `rootId`, given the groups as `groupedRows` places them. */
+export function groupOf(groups: readonly { id: string; pageIds: readonly string[] }[], rootId: string): string {
+  return groups.find((group) => group.pageIds.includes(rootId))?.id ?? OTHERS_GROUP;
 }
 
 export function searchRows(nodes: readonly NotionNode[], query: string, limit = 200): TreeRow[] {

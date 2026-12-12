@@ -84,5 +84,20 @@
   "yes": "예",
   "no": "아니오",
   "links_other": "{{count}}개 연결",
-  "items_other": "{{count}}개"
+  "items_other": "{{count}}개",
+  "groups": "그룹",
+  "explorerGroups": "탐색기 그룹",
+  "groupsInfo": "노션은 연결된 앱에 페이지가 어느 팀스페이스에 있는지 알려 주지 않으므로, 팀스페이스마다 그룹을 만들고 최상위 페이지를 넣으세요.",
+  "newGroup": "새 그룹",
+  "newGroupHint": "예: 팀스페이스 이름",
+  "groupExists": "같은 이름의 그룹이 이미 있습니다",
+  "topLevelPages": "최상위 페이지",
+  "topLevelPagesHint": "그룹이 없으면 탐색기에 모든 최상위 페이지가 보입니다. 그룹이 있으면 그룹에 넣은 페이지만 그룹 아래에 보입니다.",
+  "notInGroup": "그룹 없음",
+  "showOthers": "그룹에 없는 페이지 표시",
+  "showOthersHint": "그룹 다음에 기타 페이지 아래에 표시합니다.",
+  "otherPages": "기타 페이지",
+  "emptyGroup": "비어 있음",
+  "groupsSaveFailed": "그룹을 저장하지 못했습니다",
+  "groupPages_other": "페이지 {{count}}개"
 }

@@ -11,6 +11,7 @@ import {
 } from "./server/notion";
 import { pickToken } from "./server/token";
 import { legacyConnection } from "./server/legacyConnection";
+import { groupSettings } from "./shared/settings";
 import { createTokenStore } from "./server/tokenStore";
 import {
   addTokenRpc,
@@ -25,6 +26,8 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   const store = createTokenStore(undefined, hashToken);
+  // The Explorer's groups; the clients read and save them, the daemon only stores them.
+  server.registerSettings(groupSettings);
   // Tokens saved by earlier versions move into the store before any request reads it.
   const legacy = server.registerSettings(
     legacyConnection(async (found) => {

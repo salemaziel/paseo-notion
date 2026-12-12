@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ancestry, childrenByParent, linkParents, listMarker, notionIdFromUrl, searchRows, visibleRows } from "./tree.ts";
+import { ancestry, childrenByParent, collapsedKey, groupedRows, groupOf, linkParents, listMarker, notionIdFromUrl, searchRows, visibleRows } from "./tree.ts";
 
 const node = (id, extra = {}) => ({
   id,
@@ -71,4 +71,24 @@ test("listMarker cycles numbers, letters, and roman numerals by depth", () => {
   assert.deepEqual([1, 4, 9, 14].map((n) => listMarker(true, n, 2)), ["i.", "iv.", "ix.", "xiv."]);
   assert.equal(listMarker(true, 2, 3), "2.");
   assert.deepEqual([0, 1, 2, 3].map((d) => listMarker(false, 1, d)), ["•", "◦", "▪", "•"]);
+});
+
+test("groupedRows files top-level pages under their groups and hides the rest unless asked", () => {
+  const children = childrenByParent(
+    linkParents([node("a"), node("b"), node("c"), node("a1", { parentId: "a" }), node("d")]),
+  );
+  const groups = [
+    { id: "g1", name: "Team", pageIds: ["c", "a", "gone"] },
+    { id: "g2", name: "Empty", pageIds: [] },
+    { id: "g3", name: "Dup", pageIds: ["a"] },
+  ];
+  const shape = (rows) => rows.map((row) => ("group" in row ? `#${row.group.name}${row.hasChildren ? "+" : ""}` : `${row.depth}:${row.node.id}`));
+
+  assert.deepEqual(shape(groupedRows(children, new Set(), groups, false, "Other")), ["#Team+", "1:a", "1:c", "#Empty", "#Dup"]);
+  assert.deepEqual(shape(groupedRows(children, new Set(["a"]), groups, true, "Other")), [
+    "#Team+", "1:a", "2:a1", "1:c", "#Empty", "#Dup", "#Other+", "1:b", "1:d",
+  ]);
+  assert.deepEqual(shape(groupedRows(children, new Set([collapsedKey("g1")]), groups, false, "Other")), ["#Team+", "#Empty", "#Dup"]);
+  assert.equal(groupOf(groups, "c"), "g1");
+  assert.equal(groupOf(groups, "b"), "others");
 });

@@ -90,5 +90,21 @@
   "links_one": "{{count}} linked page",
   "links_other": "{{count}} linked pages",
   "items_one": "{{count}} item",
-  "items_other": "{{count}} items"
+  "items_other": "{{count}} items",
+  "groups": "Groups",
+  "explorerGroups": "Explorer groups",
+  "groupsInfo": "Notion doesn't tell connected apps which teamspace a page is in, so name a group for each teamspace and file its top-level pages under it.",
+  "newGroup": "New group",
+  "newGroupHint": "For example, the name of a teamspace.",
+  "groupExists": "A group with that name already exists",
+  "topLevelPages": "Top-level pages",
+  "topLevelPagesHint": "With no groups, the Explorer lists every top-level page. With groups, it lists only filed pages, under their group.",
+  "notInGroup": "Not in a group",
+  "showOthers": "Show pages not in a group",
+  "showOthersHint": "Lists them under Other pages, after the groups.",
+  "otherPages": "Other pages",
+  "emptyGroup": "Empty",
+  "groupsSaveFailed": "Couldn't save groups",
+  "groupPages_one": "{{count}} page",
+  "groupPages_other": "{{count}} pages"
 }
