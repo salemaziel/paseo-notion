@@ -82,7 +82,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(indexRpc, async ({ space, refresh }) => {
     const token = await tokenFor(space);
     if (!token) return space === null ? { status: "no-token" as const } : { status: "workspace-removed" as const };
-    return { status: "ready" as const, space: hashToken(token), ...(await getIndex(token, refresh)) };
+    return { space: hashToken(token), ...(await getIndex(token, refresh)) };
   });
 
   server.handle(pageRpc, async ({ space, id }) => {

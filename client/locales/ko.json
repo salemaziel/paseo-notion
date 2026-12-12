@@ -42,7 +42,7 @@
   "loadMoreRows": "행 더 보기",
   "loadMore": "더 보기",
   "loadingTree": "노션 페이지 목록을 불러오는 중입니다",
-  "firstLoadSlow": "처음 한 번은 15초 정도 걸립니다.",
+  "firstLoadSlow": "처음 한 번은 토큰에 공유된 모든 페이지를 읽기 때문에, 큰 워크스페이스에서는 몇 분 걸릴 수 있습니다.",
   "treeFailed": "목록을 불러오지 못했습니다",
   "tokenNeeded": "노션 토큰이 필요합니다",
   "tokenNeededDetail": "설정에서 노션 내부 통합 토큰을 저장하면 그 통합에 공유한 페이지가 여기에 나옵니다.",

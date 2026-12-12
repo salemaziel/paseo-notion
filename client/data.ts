@@ -75,8 +75,11 @@ export function useNotionIndex(space: string | null) {
     queryKey: indexKey(space),
     queryFn: () => load({ space, refresh: false }),
     staleTime: 30_000,
-    // The daemon rebuilds a stale tree in the background; poll briefly until it lands.
-    refetchInterval: (state) => (state.state.data?.status === "ready" && state.state.data.refreshing ? 3_000 : 60_000),
+    // The daemon builds the tree in the background, the first one included; poll briefly until it lands.
+    refetchInterval: (state) => {
+      const data = state.state.data;
+      return data?.status === "building" || (data?.status === "ready" && data.refreshing) ? 3_000 : 60_000;
+    },
   });
   const nodes = query.data?.status === "ready" ? query.data.nodes : NO_NODES;
   const byId = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);

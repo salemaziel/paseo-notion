@@ -120,6 +120,10 @@ interface IndexFile {
 // Keyed by token hash, one entry per workspace.
 const indexes = new Map<string, IndexFile>();
 const builds = new Map<string, Promise<IndexFile>>();
+/** Why the last build failed, for a token with no tree yet; the next request reports it once. */
+const buildErrors = new Map<string, Error>();
+/** How long a request waits for a build before answering that it is still building. Paseo gives up on a plugin request after 30 seconds. */
+const BUILD_WAIT_MS = 20_000;
 const names = new Map<string, string | null>();
 
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 16);
@@ -228,6 +232,11 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
       })
       .finally(() => builds.delete(tokenHash));
     builds.set(tokenHash, build);
+    buildErrors.delete(tokenHash);
+    build.catch((error: Error) => {
+      if (!indexes.has(tokenHash)) buildErrors.set(tokenHash, error);
+      console.error("Building the Notion tree failed", error);
+    });
   }
   return build;
 }
@@ -243,19 +252,34 @@ export async function forgetOtherWorkspaces(tokens: string[]) {
   await Promise.all(stale.map((file) => rm(join(CACHE_DIR, file), { force: true })));
 }
 
-/** Answers from the cached tree and rebuilds it in the background once it is stale. */
-export async function getIndex(token: string, refresh: boolean) {
+/**
+ * Answers from the cached tree and rebuilds it in the background once it is stale or `refresh` asks.
+ * A large workspace takes minutes to list, so with no tree yet this waits a while and then answers
+ * `building`; the build carries on and a later request gets its result.
+ */
+export async function getIndex(
+  token: string,
+  refresh: boolean,
+): Promise<{ status: "ready"; nodes: NotionNode[]; builtAt: string; refreshing: boolean } | { status: "building" }> {
   const tokenHash = hashToken(token);
   const index = indexes.get(tokenHash) ?? (await loadCache(tokenHash));
   if (index) indexes.set(tokenHash, index);
-  if (!index || refresh) {
-    const built = await startBuild(token, refresh);
-    return { nodes: built.nodes, builtAt: built.builtAt, refreshing: false };
+  if (!index) {
+    const failed = buildErrors.get(tokenHash);
+    if (failed && !builds.has(tokenHash)) {
+      buildErrors.delete(tokenHash);
+      throw failed;
+    }
+    const build = startBuild(token, refresh);
+    const built = await Promise.race([build, sleep(BUILD_WAIT_MS).then(() => null)]).catch((error: Error) => {
+      // This request reports the failure, so the next one starts a new build instead of reporting it again.
+      buildErrors.delete(tokenHash);
+      throw error;
+    });
+    return built ? { status: "ready", nodes: built.nodes, builtAt: built.builtAt, refreshing: false } : { status: "building" };
   }
-  if (Date.now() - Date.parse(index.builtAt) > INDEX_STALE_MS) {
-    startBuild(token, false).catch((error) => console.error("Background Notion index refresh failed", error));
-  }
-  return { nodes: index.nodes, builtAt: index.builtAt, refreshing: builds.has(tokenHash) };
+  if (refresh || Date.now() - Date.parse(index.builtAt) > INDEX_STALE_MS) startBuild(token, refresh).catch(() => {});
+  return { status: "ready", nodes: index.nodes, builtAt: index.builtAt, refreshing: builds.has(tokenHash) };
 }
 
 // ---------------------------------------------------------------------------

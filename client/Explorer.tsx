@@ -29,7 +29,7 @@ export function createExplorer(actions: ExplorerActions) {
     const [picking, setPicking] = useState(false);
     const [search, setSearch] = useState("");
     // With no pick the daemon uses the first token, so its answer names the workspace on screen.
-    const space = query.data?.status === "ready" ? query.data.space : state.space;
+    const space = query.data?.status === "ready" || query.data?.status === "building" ? query.data.space : state.space;
     const removed = query.data?.status === "workspace-removed";
     const expanded = useMemo(() => new Set(state.expanded), [state.expanded]);
     const activeId = usePlace(workspaceId)?.id;
@@ -59,7 +59,7 @@ export function createExplorer(actions: ExplorerActions) {
       setState({ ...state, expanded: expanded.has(id) ? state.expanded.filter((x) => x !== id) : [...state.expanded, id] });
 
     const body = (() => {
-      if (query.isPending || removed) {
+      if (query.isPending || removed || query.data?.status === "building") {
         return (
           <Notice colors={colors} busy title={t("loadingTree")} detail={t("firstLoadSlow")} />
         );

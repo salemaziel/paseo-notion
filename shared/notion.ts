@@ -81,6 +81,8 @@ export const indexRpc = defineRpc({
       builtAt: z.string(),
       refreshing: z.boolean(),
     }),
+    /** The first tree for this token is still being built; ask again shortly. */
+    z.object({ status: z.literal("building"), space: z.string() }),
     z.object({ status: z.literal("no-token") }),
     /** `space` named a workspace whose token was removed. */
     z.object({ status: z.literal("workspace-removed") }),

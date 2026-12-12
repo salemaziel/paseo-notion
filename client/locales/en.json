@@ -46,7 +46,7 @@
   "loadMoreRows": "Load more rows",
   "loadMore": "Load more",
   "loadingTree": "Loading Notion pages",
-  "firstLoadSlow": "The first load takes about 15 seconds.",
+  "firstLoadSlow": "The first load lists every page shared with the token, which takes a few minutes in a large workspace.",
   "treeFailed": "Couldn't load pages",
   "tokenNeeded": "Notion token needed",
   "tokenNeededDetail": "Save a Notion internal integration token in Settings, and the pages shared with that integration appear here.",
