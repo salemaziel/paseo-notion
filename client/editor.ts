@@ -111,7 +111,9 @@ export function useEditor(space: string | null, id: string): BlockEditor {
       editSiblings(blocks, block.id, (list, i) => list.map((item, j) => (j === i ? { ...block, children: item.children } : item))),
     );
   // Changes Notion has not saved stay on the page and wait for `retry`; a refetch would wipe them.
-  const keep = (entry: Unsaved) => {
+  // A change sent before a discard is dropped, not kept, when it fails.
+  const keep = (entry: Unsaved, generation = session.generation) => {
+    if (generation !== session.generation) return;
     session.unsaved.push(entry);
     sessionsChanged();
   };
@@ -123,20 +125,28 @@ export function useEditor(space: string | null, id: string): BlockEditor {
     if (!pageId) return;
     session.saving += 1;
     sessionsChanged();
+    const generation = session.generation;
     session.queue = session.queue.then(() => {
       // Waits with the block it depends on instead of failing on a local ID.
-      if (ID_FIELDS.some((name) => unresolved((change as Record<string, unknown>)[name]))) return keep(entry);
+      if (ID_FIELDS.some((name) => unresolved((change as Record<string, unknown>)[name]))) return keep(entry, generation);
+      // A leftover's ID is Notion's own: the page may show its replacement under the same ID.
       const sent = Object.fromEntries(
         Object.entries(change).map(([name, value]) => [
           name,
-          ID_FIELDS.includes(name) ? (session.alias.get(value as string) ?? value) : value,
+          ID_FIELDS.includes(name) && entry.op !== "leftover" ? (session.alias.get(value as string) ?? value) : value,
         ]),
       ) as BlockChange;
       return edit({ space, pageId, change: sent }).then(
-        ({ block }) => done?.(block as Block | null),
+        ({ block, removeFailed }) => {
+          done?.(block as Block | null);
+          if (removeFailed && sent.op === "insert" && sent.removeId) {
+            toast.error(t("saveFailed", { message: removeFailed }));
+            keep({ op: "leftover", notionId: sent.removeId }, generation);
+          }
+        },
         (error: unknown) => {
           toast.error(t("saveFailed", { message: (error as Error).message }));
-          keep(entry);
+          keep(entry, generation);
         },
       );
     }).finally(() => {
@@ -190,8 +200,11 @@ export function useEditor(space: string | null, id: string): BlockEditor {
     // Each block goes where the page shows it now, after the block above it or first in its parent.
     const creates = new Map<string, boolean>();
     for (const entry of entries) if (entry.op === "create") creates.set(entry.id, creates.get(entry.id) || entry.remove);
+    // In page order, so a block goes out after the block above it and its parent, and one Try again sends them all.
+    const order = new Map(flat(blocks).map((block, i) => [block.id, i]));
+    const byPosition = [...creates].sort(([a], [b]) => (order.get(a) ?? Infinity) - (order.get(b) ?? Infinity));
     const made = new Set<string>();
-    for (const [blockId, remove] of creates) {
+    for (const [blockId, remove] of byPosition) {
       const at = locate(blocks, blockId);
       const block = at?.list[at.index];
       const parentId = block && parentOf(block);
@@ -204,6 +217,10 @@ export function useEditor(space: string | null, id: string): BlockEditor {
     const sent = new Set<string>();
     for (const entry of entries) {
       if (entry.op === "create") continue;
+      if (entry.op === "leftover") {
+        send({ op: "delete", blockId: entry.notionId }, undefined, entry);
+        continue;
+      }
       const { change, done } = entry;
       if (change.op === "text" || change.op === "check") {
         const block = find(change.blockId);
@@ -229,6 +246,7 @@ export function useEditor(space: string | null, id: string): BlockEditor {
   };
   const discard = () => {
     session.unsaved = [];
+    session.generation += 1;
     sessionsChanged();
   };
   const withText = (block: Block, richText: RichItem[], type = block.type): Block => {
@@ -373,7 +391,9 @@ export function useEditor(space: string | null, id: string): BlockEditor {
       // A block whose insert failed never reached Notion, so its unsaved changes go with it.
       if (unresolved(block.id) && session.unsaved.some((entry) => entry.op === "create" && entry.id === block.id)) {
         session.unsaved = session.unsaved.filter((entry) =>
-          entry.op === "create" ? entry.id !== block.id : !ID_FIELDS.some((name) => (entry.change as Record<string, unknown>)[name] === block.id),
+          entry.op === "create"
+            ? entry.id !== block.id
+            : entry.op === "leftover" || !ID_FIELDS.some((name) => (entry.change as Record<string, unknown>)[name] === block.id),
         );
         sessionsChanged();
         return;

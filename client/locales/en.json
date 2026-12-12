@@ -77,7 +77,6 @@
   "tokenSaveFailed": "Couldn't save Notion token",
   "tokenExists": "Token already added",
   "tokenAdded": "Added Notion token",
-  "readingWorkspaceName": "Reading workspace name",
   "delete": "Delete",
   "tokenDeleted": "Deleted Notion token",
   "addTokenLabel": "Add internal integration token",

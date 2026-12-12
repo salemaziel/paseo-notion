@@ -2,9 +2,13 @@ import { useSyncExternalStore } from "react";
 import type { BlockChange, NotionPage } from "../shared/notion";
 import type { Block } from "./Blocks";
 
-/** A change Notion has not saved: a block made or remade here, or any other change. */
+/**
+ * A change Notion has not saved: a block made or remade here, a block a remake left behind in Notion
+ * (by its Notion ID, which the page no longer shows), or any other change.
+ */
 export type Unsaved =
   | { op: "create"; id: string; remove: boolean }
+  | { op: "leftover"; notionId: string }
   | { op: "other"; change: BlockChange; done?: (block: Block | null) => void };
 
 /** One page's edits. They outlive the page's view, so opening another page and coming back keeps them. */
@@ -17,6 +21,8 @@ export interface Session {
   unsaved: Unsaved[];
   /** Changes sent or waiting their turn to be sent. */
   saving: number;
+  /** Goes up when unsaved changes are discarded, so changes sent before that are not kept when they fail. */
+  generation: number;
   /** The page as last edited here, shown again if the query cache let it go while changes were pending. */
   data?: NotionPage;
 }
@@ -37,7 +43,7 @@ export function getSession(space: string | null, id: string): Session {
   const key = sessionKey(space, id);
   let found = sessions.get(key);
   if (!found) {
-    found = { queue: Promise.resolve(), alias: new Map(), unsaved: [], saving: 0 };
+    found = { queue: Promise.resolve(), alias: new Map(), unsaved: [], saving: 0, generation: 0 };
     sessions.set(key, found);
   }
   return found;

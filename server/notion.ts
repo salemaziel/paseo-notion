@@ -399,7 +399,11 @@ export async function getDatabase(token: string, id: string, cursor: string | nu
 }
 
 /** Saves one edit; the page's cached copy is dropped because Notion rounds edit times to the minute. */
-export async function editPage(token: string, pageId: string, change: BlockChange): Promise<{ block: Json | null }> {
+export async function editPage(
+  token: string,
+  pageId: string,
+  change: BlockChange,
+): Promise<{ block: Json | null; removeFailed?: string }> {
   pages.delete(pageId);
   switch (change.op) {
     case "text":
@@ -430,8 +434,15 @@ export async function editPage(token: string, pageId: string, change: BlockChang
         "PATCH",
         { once: true },
       );
-      // Created first, so a failure here leaves a duplicate instead of losing the text.
-      if (change.removeId) await notion(token, `/blocks/${change.removeId}`, undefined, "DELETE");
+      // Created first, so a failed delete leaves the old block instead of losing the text. The new block is
+      // still reported, so a retry deletes only the old one instead of making the block again.
+      if (change.removeId) {
+        try {
+          await notion(token, `/blocks/${change.removeId}`, undefined, "DELETE");
+        } catch (error) {
+          return { block: created.results[0], removeFailed: (error as Error).message };
+        }
+      }
       return { block: created.results[0] };
     }
     case "delete":

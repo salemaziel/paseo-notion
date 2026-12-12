@@ -188,6 +188,9 @@ export type BlockIcon = z.infer<typeof blockIcon>;
 export const editRpc = defineRpc({
   name: "notion.edit",
   input: z.object({ space, pageId: notionId, change: blockChange }),
-  /** The block as Notion saved it; null for deletes and title changes. */
-  output: z.object({ block: z.unknown().nullable() }),
+  /**
+   * The block as Notion saved it; null for deletes and title changes. `removeFailed` is set when an
+   * insert made its block but could not delete the one it replaces, which still needs deleting.
+   */
+  output: z.object({ block: z.unknown().nullable(), removeFailed: z.string().optional() }),
 });
