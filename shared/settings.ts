@@ -29,4 +29,15 @@ export const explorerSettings = defineSettings({
   schema: z.object({ expanded: z.record(z.string(), z.array(z.string())).default({}) }),
 });
 
+/** Reading preferences kept on this device. */
+export const readingSettings = defineSettings({
+  id: "reading",
+  scope: "device",
+  version: 1,
+  schema: z.object({
+    /** External images load from third-party hosts; off by default so opening a page does not contact them. */
+    loadExternalImages: z.boolean().default(false),
+  }),
+});
+
 export const NO_GROUPS: SpaceGroups = { groups: [], showOthers: false };
