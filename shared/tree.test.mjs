@@ -92,3 +92,11 @@ test("groupedRows files top-level pages under their groups and hides the rest un
   assert.equal(groupOf(groups, "c"), "g1");
   assert.equal(groupOf(groups, "b"), "others");
 });
+
+test("childrenByParent uses the caller locale instead of hard-coding Korean", () => {
+  const nodes = [node("z", { title: "z" }), node("a", { title: "a" }), node("ä", { title: "ä" })];
+  const sv = childrenByParent(nodes, "sv").get(null).map((n) => n.id);
+  const de = childrenByParent(nodes, "de").get(null).map((n) => n.id);
+  assert.deepEqual(sv, ["a", "z", "ä"]);
+  assert.deepEqual(de, ["a", "ä", "z"]);
+});

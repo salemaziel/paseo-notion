@@ -20,7 +20,7 @@ export function linkParents(nodes: NotionNode[]): NotionNode[] {
 }
 
 /** Database rows newest first, like a table sorted by last edit; everything else by title. */
-export function childrenByParent(nodes: readonly NotionNode[]): Map<string | null, NotionNode[]> {
+export function childrenByParent(nodes: readonly NotionNode[], locale?: string): Map<string | null, NotionNode[]> {
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const children = new Map<string | null, NotionNode[]>();
   for (const node of nodes) {
@@ -32,7 +32,7 @@ export function childrenByParent(nodes: readonly NotionNode[]): Map<string | nul
     if (parentId !== null && byId.get(parentId)?.kind === "database") {
       list.sort((a, b) => b.lastEdited.localeCompare(a.lastEdited));
     } else {
-      list.sort((a, b) => a.title.localeCompare(b.title, "ko"));
+      list.sort((a, b) => a.title.localeCompare(b.title, locale));
     }
   }
   return children;
