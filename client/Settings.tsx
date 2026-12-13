@@ -1,4 +1,4 @@
-import { useSettings, useTranslation } from "@getpaseo/plugin/client";
+import { useTranslation } from "@getpaseo/plugin/client";
 import {
   SettingsAction,
   SettingsCard,
@@ -8,60 +8,72 @@ import {
   SettingsSection,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useQueryClient } from "@tanstack/react-query";
-import { useRef } from "react";
-import { connection } from "../shared/notion";
-import { useWorkspaces } from "./data";
+import { useRef, useState } from "react";
+import { useAddToken, useNotionTokens, useRemoveToken } from "./data";
 import { messages } from "./messages";
 
 export function ConnectionSettings() {
-  const settings = useSettings(connection);
-  const workspaces = useWorkspaces();
+  const tokens = useNotionTokens();
+  const addToken = useAddToken();
+  const removeToken = useRemoveToken();
   const input = useRef<SettingsInputHandle>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const toast = useToast();
-  const queries = useQueryClient();
   const { t } = useTranslation(messages);
 
-  if (settings.status === "loading") return null;
-  if (settings.status !== "ready") {
+  if (tokens.isPending) return null;
+  if (tokens.isError) {
     return (
       <SettingsSection title={t("notionConnection")}>
         <SettingsCard>
-          <SettingsRow label={t("settingsFailed")} error={settings.error} />
+          <SettingsRow label={t("settingsFailed")} error={tokens.error.message} />
         </SettingsCard>
       </SettingsSection>
     );
   }
 
-  const tokens = settings.values.tokens;
-  const write = async (next: string[], done: string) => {
-    if (!(await settings.save({ ...settings.values, tokens: next }, settings.revision))) {
-      toast.error(t("tokenSaveFailed"));
-      return false;
-    }
-    await queries.invalidateQueries({ queryKey: ["notion"] });
-    toast.show(done, { variant: "success" });
-    return true;
-  };
+  const busy = addToken.isPending || removeToken.isPending;
+
   const add = async () => {
     const token = input.current?.getText().trim() ?? "";
     if (!token) return;
-    if (tokens.includes(token)) return toast.error(t("tokenExists"));
-    if (await write([...tokens, token], t("tokenAdded"))) input.current?.replaceText("");
+    setSaveError(null);
+    try {
+      const result = await addToken.mutateAsync(token);
+      if (result.status === "duplicate") {
+        toast.error(t("tokenExists"));
+        return;
+      }
+      input.current?.replaceText("");
+      toast.show(t("tokenAdded"), { variant: "success" });
+    } catch (error) {
+      setSaveError((error as Error).message);
+      toast.error(t("tokenSaveFailed"));
+    }
+  };
+
+  const remove = async (id: string) => {
+    setSaveError(null);
+    try {
+      await removeToken.mutateAsync(id);
+      toast.show(t("tokenDeleted"), { variant: "success" });
+    } catch (error) {
+      setSaveError((error as Error).message);
+      toast.error(t("tokenSaveFailed"));
+    }
   };
 
   return (
     <SettingsSection title={t("notionConnection")}>
       <SettingsCard>
-        {tokens.map((token, i) => (
+        {tokens.data.map((item) => (
           <SettingsAction
-            key={token}
-            // Names come back in token order; hide them while a save reorders the list.
-            label={(!workspaces.isFetching && workspaces.data?.[i]?.name) || t("readingWorkspaceName")}
-            hint={`${token.slice(0, 4)}…${token.slice(-4)}`}
+            key={item.id}
+            label={item.error ? t("connectionError", { message: item.error }) : (item.name ?? t("unnamedWorkspace"))}
+            hint={`…${item.lastFour}`}
             actionLabel={t("delete")}
-            disabled={settings.saving}
-            onPress={() => void write(tokens.filter((other) => other !== token), t("tokenDeleted"))}
+            disabled={busy}
+            onPress={() => void remove(item.id)}
           />
         ))}
         <SettingsInput
@@ -70,10 +82,10 @@ export function ConnectionSettings() {
           hint={t("addTokenHint")}
           placeholder="ntn_..."
           secureTextEntry
-          onChangeText={() => {}}
-          error={settings.saveError ?? null}
+          onChangeText={() => setSaveError(null)}
+          error={saveError}
         />
-        <SettingsAction label={t("addToken")} actionLabel={t("add")} disabled={settings.saving} onPress={() => void add()} />
+        <SettingsAction label={t("addToken")} actionLabel={t("add")} disabled={busy} onPress={() => void add()} />
       </SettingsCard>
     </SettingsSection>
   );

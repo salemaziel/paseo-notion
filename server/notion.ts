@@ -4,40 +4,49 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BlockChange, DatabaseCell, NotionDatabase, NotionNode, NotionPage, PropertyValue } from "../shared/notion";
 import { linkParents } from "../shared/tree";
+import { forgetBuckets, pause, take } from "./limit";
 
 // Notion API objects are large and loosely typed; this module reads only the fields it names.
 type Json = any;
 
 const API = "https://api.notion.com/v1";
-const VERSION = "2025-09-03";
+const VERSION = "2026-03-11";
 const CACHE_DIR = join(homedir(), ".cache", "paseo-notion");
 const cacheFile = (tokenHash: string) => join(CACHE_DIR, `index-${tokenHash}.json`);
 const INDEX_STALE_MS = 10 * 60_000;
 // File and image URLs in block payloads are signed for one hour.
 const PAGE_CACHE_MS = 45 * 60_000;
 const PAGE_CACHE_LIMIT = 50;
-// Notion allows about three requests per second on average with short bursts.
-const MAX_CONCURRENT = 6;
+const TIMEOUT_MS = 30_000;
+const RATE_LIMIT_RETRIES = 5;
+const ERROR_RETRIES = 3;
 
-let active = 0;
-const waiting: (() => void)[] = [];
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function withSlot<T>(run: () => Promise<T>): Promise<T> {
-  if (active < MAX_CONCURRENT) active++;
-  else await new Promise<void>((resolve) => waiting.push(resolve));
-  try {
-    return await run();
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  }
+interface RequestOptions {
+  /** Index builds; page loads and edits go before them. */
+  background?: boolean;
+  /** Requests that add content are not repeated after a timeout or a server error, which may have saved them. */
+  once?: boolean;
 }
 
-async function notion(token: string, path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<Json> {
-  return withSlot(async () => {
-    for (let attempt = 0; ; attempt++) {
-      const response = await fetch(API + path, {
+async function notion(
+  token: string,
+  path: string,
+  body?: unknown,
+  method = body === undefined ? "GET" : "POST",
+  { background = false, once = false }: RequestOptions = {},
+): Promise<Json> {
+  const key = hashToken(token);
+  for (let attempt = 0, failures = 0; ; attempt++) {
+    await take(key, background);
+    // The timeout covers the whole exchange, body included.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetch(API + path, {
         method,
         headers: {
           Authorization: `Bearer ${token}`,
@@ -45,20 +54,45 @@ async function notion(token: string, path: string, body?: unknown, method = body
           "Content-Type": "application/json",
         },
         body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
       });
-      if (response.status === 429 && attempt < 5) {
-        const seconds = Number(response.headers.get("retry-after")) || 1;
-        await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+      text = await response.text();
+    } catch (error) {
+      if (!once && failures++ < ERROR_RETRIES) {
+        await sleep(backoff(failures));
         continue;
       }
-      const json = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(`Notion API ${response.status}: ${json.message ?? response.statusText}`);
-      }
-      return json;
+      throw new Error(
+        controller.signal.aborted
+          ? `Notion API did not answer within ${TIMEOUT_MS / 1000} seconds`
+          : `Notion API unreachable: ${(error as Error).message}`,
+      );
+    } finally {
+      clearTimeout(timer);
     }
-  });
+    if (response.status === 429 && attempt < RATE_LIMIT_RETRIES) {
+      pause(key, Number(response.headers.get("retry-after")) || 1);
+      continue;
+    }
+    if (response.status >= 500 && !once && failures++ < ERROR_RETRIES) {
+      await sleep(backoff(failures));
+      continue;
+    }
+    let json: Json = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      // A non-JSON error page; the status line below still says what happened.
+    }
+    if (!response.ok) {
+      throw new Error(`Notion API ${response.status}: ${json.message ?? response.statusText}`);
+    }
+    return json;
+  }
 }
+
+/** Half a second, then one, then two, each with up to a quarter second of jitter. */
+const backoff = (failures: number) => 500 * 2 ** (failures - 1) + Math.random() * 250;
 
 const plain = (text: Json[] | undefined) => (text ?? []).map((part) => part.plain_text).join("");
 
@@ -86,9 +120,22 @@ interface IndexFile {
 // Keyed by token hash, one entry per workspace.
 const indexes = new Map<string, IndexFile>();
 const builds = new Map<string, Promise<IndexFile>>();
+/** Why the last build failed, for a token with no tree yet; the next request reports it once. */
+const buildErrors = new Map<string, Error>();
+/** How long a request waits for a build before answering that it is still building. Paseo gives up on a plugin request after 30 seconds. */
+const BUILD_WAIT_MS = 20_000;
 const names = new Map<string, string | null>();
 
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 16);
+
+/** Validates a token against Notion's `/users/me` and caches its workspace name. */
+export async function verifyToken(token: string) {
+  const me = await notion(token, "/users/me");
+  const id = hashToken(token);
+  const name = me.bot?.workspace_name || me.name || null;
+  names.set(id, name);
+  return { id, name };
+}
 
 /** The workspace a token belongs to, named as Notion's workspace switcher names it. */
 export async function describeWorkspace(token: string) {
@@ -118,7 +165,7 @@ async function buildIndex(token: string, knownBlockParents: Record<string, strin
   const results: Json[] = [];
   let cursor: string | undefined;
   do {
-    const page = await notion(token, "/search", { page_size: 100, start_cursor: cursor });
+    const page = await notion(token, "/search", { page_size: 100, start_cursor: cursor }, "POST", { background: true });
     results.push(...page.results);
     cursor = page.has_more ? page.next_cursor : undefined;
   } while (cursor);
@@ -143,7 +190,7 @@ async function buildIndex(token: string, knownBlockParents: Record<string, strin
     if (id in blockParents) return blockParents[id];
     let pending = resolving.get(id);
     if (!pending) {
-      pending = notion(token, `/blocks/${id}`)
+      pending = notion(token, `/blocks/${id}`, undefined, "GET", { background: true })
         .then((block) => parentOf(block.parent))
         .then((parent) => (blockParents[id] = parent))
         // An unreadable block leaves its page at the root for this build only.
@@ -155,7 +202,7 @@ async function buildIndex(token: string, knownBlockParents: Record<string, strin
 
   const nodes = await Promise.all(
     results
-      .filter((item) => !item.in_trash && !item.archived)
+      .filter((item) => !item.in_trash)
       .map(
         async (item): Promise<NotionNode> => ({
           id: item.id,
@@ -185,6 +232,11 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
       })
       .finally(() => builds.delete(tokenHash));
     builds.set(tokenHash, build);
+    buildErrors.delete(tokenHash);
+    build.catch((error: Error) => {
+      if (!indexes.has(tokenHash)) buildErrors.set(tokenHash, error);
+      console.error("Building the Notion tree failed", error);
+    });
   }
   return build;
 }
@@ -193,25 +245,41 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
 export async function forgetOtherWorkspaces(tokens: string[]) {
   const keep = new Set(tokens.map(hashToken));
   for (const tokenHash of indexes.keys()) if (!keep.has(tokenHash)) indexes.delete(tokenHash);
+  forgetBuckets(keep);
   // shortcut: a build still running for a removed token writes its file afterwards; the next settings change or plugin start deletes it.
   const files = await readdir(CACHE_DIR).catch(() => [] as string[]);
   const stale = files.filter((file) => /^index(-[0-9a-f]{16})?\.json$/.test(file) && !keep.has(file.slice(6, 22)));
   await Promise.all(stale.map((file) => rm(join(CACHE_DIR, file), { force: true })));
 }
 
-/** Answers from the cached tree and rebuilds it in the background once it is stale. */
-export async function getIndex(token: string, refresh: boolean) {
+/**
+ * Answers from the cached tree and rebuilds it in the background once it is stale or `refresh` asks.
+ * A large workspace takes minutes to list, so with no tree yet this waits a while and then answers
+ * `building`; the build carries on and a later request gets its result.
+ */
+export async function getIndex(
+  token: string,
+  refresh: boolean,
+): Promise<{ status: "ready"; nodes: NotionNode[]; builtAt: string; refreshing: boolean } | { status: "building" }> {
   const tokenHash = hashToken(token);
   const index = indexes.get(tokenHash) ?? (await loadCache(tokenHash));
   if (index) indexes.set(tokenHash, index);
-  if (!index || refresh) {
-    const built = await startBuild(token, refresh);
-    return { nodes: built.nodes, builtAt: built.builtAt, refreshing: false };
+  if (!index) {
+    const failed = buildErrors.get(tokenHash);
+    if (failed && !builds.has(tokenHash)) {
+      buildErrors.delete(tokenHash);
+      throw failed;
+    }
+    const build = startBuild(token, refresh);
+    const built = await Promise.race([build, sleep(BUILD_WAIT_MS).then(() => null)]).catch((error: Error) => {
+      // This request reports the failure, so the next one starts a new build instead of reporting it again.
+      buildErrors.delete(tokenHash);
+      throw error;
+    });
+    return built ? { status: "ready", nodes: built.nodes, builtAt: built.builtAt, refreshing: false } : { status: "building" };
   }
-  if (Date.now() - Date.parse(index.builtAt) > INDEX_STALE_MS) {
-    startBuild(token, false).catch((error) => console.error("Background Notion index refresh failed", error));
-  }
-  return { nodes: index.nodes, builtAt: index.builtAt, refreshing: builds.has(tokenHash) };
+  if (refresh || Date.now() - Date.parse(index.builtAt) > INDEX_STALE_MS) startBuild(token, refresh).catch(() => {});
+  return { status: "ready", nodes: index.nodes, builtAt: index.builtAt, refreshing: builds.has(tokenHash) };
 }
 
 // ---------------------------------------------------------------------------
@@ -355,7 +423,11 @@ export async function getDatabase(token: string, id: string, cursor: string | nu
 }
 
 /** Saves one edit; the page's cached copy is dropped because Notion rounds edit times to the minute. */
-export async function editPage(token: string, pageId: string, change: BlockChange): Promise<{ block: Json | null }> {
+export async function editPage(
+  token: string,
+  pageId: string,
+  change: BlockChange,
+): Promise<{ block: Json | null; removeFailed?: string }> {
   pages.delete(pageId);
   switch (change.op) {
     case "text":
@@ -366,21 +438,35 @@ export async function editPage(token: string, pageId: string, change: BlockChang
       const { type, props = {} } = change;
       const value =
         type === "code"
-          ? { rich_text: change.richText, language: props.language ?? "plain text" }
+          ? { rich_text: change.richText, language: props.language ?? "plain text", ...(props.caption ? { caption: props.caption } : {}) }
           : {
               rich_text: change.richText,
               color: props.color,
               ...(type === "to_do" ? { checked: !!props.checked } : {}),
-              ...(type === "callout" && props.emoji ? { icon: { type: "emoji", emoji: props.emoji } } : {}),
+              ...(type.startsWith("heading_") && props.toggleable ? { is_toggleable: true } : {}),
+              ...(type === "callout" && props.icon ? { icon: props.icon } : {}),
             };
+      const position = change.afterId
+        ? { type: "after_block", after_block: { id: change.afterId } }
+        : change.atStart
+          ? { type: "start" }
+          : undefined;
       const created = await notion(
         token,
         `/blocks/${change.parentId}/children`,
-        { children: [{ object: "block", type, [type]: value }], after: change.afterId },
+        { children: [{ object: "block", type, [type]: value }], position },
         "PATCH",
+        { once: true },
       );
-      // Created first, so a failure here leaves a duplicate instead of losing the text.
-      if (change.removeId) await notion(token, `/blocks/${change.removeId}`, undefined, "DELETE");
+      // Created first, so a failed delete leaves the old block instead of losing the text. The new block is
+      // still reported, so a retry deletes only the old one instead of making the block again.
+      if (change.removeId) {
+        try {
+          await notion(token, `/blocks/${change.removeId}`, undefined, "DELETE");
+        } catch (error) {
+          return { block: created.results[0], removeFailed: (error as Error).message };
+        }
+      }
       return { block: created.results[0] };
     }
     case "delete":

@@ -18,10 +18,10 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --no-warnings --test shared/tree.test.mjs shared/edit.test.mjs server/token.test.mjs"
+    "test": "node --experimental-strip-types --no-warnings --test shared/tree.test.mjs shared/edit.test.mjs shared/link.test.mjs server/token.test.mjs server/tokenStore.test.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.15.4",
+    "@getpaseo/plugin": "0.21.1",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^22.20.5",
     "@types/react": "~19.2.0",

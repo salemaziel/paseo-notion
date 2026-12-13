@@ -1,14 +1,27 @@
-import { type PluginWorkspacePanelProps, useTabState, useTranslation } from "@getpaseo/plugin/client";
+import { type PluginWorkspacePanelProps, useSettings, useTabState, useTranslation } from "@getpaseo/plugin/client";
 import { FlatList, Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
-import { ancestry, searchRows, type TreeRow, visibleRows } from "../shared/tree";
+import { NO_GROUPS, groupSettings } from "../shared/settings";
+import {
+  ancestry,
+  collapsedKey,
+  type ExplorerRow,
+  type GroupRow,
+  groupedRows,
+  groupOf,
+  searchRows,
+  type TreeRow,
+  visibleRows,
+} from "../shared/tree";
 import { useNotionIndex, useRefreshIndex, useWorkspaces } from "./data";
+import { useExpanded } from "./expanded";
 import { messages } from "./messages";
 import { HoverPressable, IconButton, NodeIcon, Notice } from "./parts";
 import { type Spot, usePlace } from "./store";
 
+// `expanded` is where earlier versions kept open branches; it seeds a workspace with none saved yet.
 const tabSchema = z.object({ expanded: z.array(z.string()), space: z.string().nullable().default(null) });
 const ROW_HEIGHT = 28;
 const INDENT = 14;
@@ -29,9 +42,13 @@ export function createExplorer(actions: ExplorerActions) {
     const [picking, setPicking] = useState(false);
     const [search, setSearch] = useState("");
     // With no pick the daemon uses the first token, so its answer names the workspace on screen.
-    const space = query.data?.status === "ready" ? query.data.space : state.space;
+    const space = query.data?.status === "ready" || query.data?.status === "building" ? query.data.space : state.space;
     const removed = query.data?.status === "workspace-removed";
-    const expanded = useMemo(() => new Set(state.expanded), [state.expanded]);
+    const branches = useExpanded(space, state.expanded);
+    const expanded = branches.expanded;
+    const groupState = useSettings(groupSettings);
+    const filed = (groupState.status === "ready" && space ? groupState.values.spaces[space] : undefined) ?? NO_GROUPS;
+    const grouped = filed.groups.length > 0;
     const activeId = usePlace(workspaceId)?.id;
 
     // A removed workspace's tree is gone; fall back to the first remaining one.
@@ -41,25 +58,30 @@ export function createExplorer(actions: ExplorerActions) {
 
     // Reveal the page shown in the center, as a file explorer reveals the open file.
     useEffect(() => {
-      if (!activeId) return;
-      const hidden = ancestry(byId, activeId)
+      if (!activeId || !branches.ready || groupState.status === "loading") return;
+      const chain = ancestry(byId, activeId);
+      if (!chain.length) return;
+      const hidden = chain
         .slice(0, -1)
         .map((node) => node.id)
         .filter((id) => !expanded.has(id));
-      if (hidden.length) setState({ ...state, expanded: [...state.expanded, ...hidden] });
+      // Its group's heading opens too, when the groups show it.
+      const heading = grouped ? collapsedKey(groupOf(filed.groups, chain[0].id)) : null;
+      if (heading && expanded.has(heading)) branches.set([...expanded].filter((id) => id !== heading).concat(hidden));
+      else if (hidden.length) branches.open(hidden);
       // Only a newly shown page should expand its ancestors, not a manual collapse.
-    }, [activeId, byId]);
+    }, [activeId, byId, branches.ready, groupState.status]);
 
-    const rows = useMemo(
-      () => (search.trim() ? searchRows(nodes, search) : visibleRows(children, expanded)),
-      [search, nodes, children, expanded],
-    );
+    const rows = useMemo<ExplorerRow[]>(() => {
+      if (search.trim()) return searchRows(nodes, search);
+      if (grouped) return groupedRows(children, expanded, filed.groups, filed.showOthers, t("otherPages"));
+      return visibleRows(children, expanded);
+    }, [search, nodes, children, expanded, grouped, filed, t]);
 
-    const toggle = (id: string) =>
-      setState({ ...state, expanded: expanded.has(id) ? state.expanded.filter((x) => x !== id) : [...state.expanded, id] });
+    const toggle = (id: string) => branches.toggle(id);
 
     const body = (() => {
-      if (query.isPending || removed) {
+      if (query.isPending || removed || query.data?.status === "building") {
         return (
           <Notice colors={colors} busy title={t("loadingTree")} detail={t("firstLoadSlow")} />
         );
@@ -90,10 +112,18 @@ export function createExplorer(actions: ExplorerActions) {
       return (
         <FlatList
           data={rows}
-          keyExtractor={(row) => row.node.id}
+          keyExtractor={(row) => ("group" in row ? `group:${row.group.id}` : row.node.id)}
           extraData={[activeId, expanded]}
           contentContainerStyle={{ paddingVertical: 4 }}
-          renderItem={({ item }) => (
+          renderItem={({ item }) =>
+            "group" in item ? (
+              <GroupHeading
+                row={item}
+                colors={colors}
+                open={!expanded.has(collapsedKey(item.group.id))}
+                onToggle={() => toggle(collapsedKey(item.group.id))}
+              />
+            ) : (
             <Row
               row={item}
               colors={colors}
@@ -213,6 +243,47 @@ export function createExplorer(actions: ExplorerActions) {
       </View>
     );
   };
+}
+
+function GroupHeading({
+  row,
+  colors,
+  open,
+  onToggle,
+}: {
+  row: GroupRow;
+  colors: PluginWorkspacePanelProps["theme"]["colors"];
+  open: boolean;
+  onToggle(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const name = row.group.name.trim() || t("untitled");
+  return (
+    <HoverPressable
+      colors={colors}
+      onPress={onToggle}
+      accessibilityLabel={open ? t("collapseTitle", { title: name }) : t("expandTitle", { title: name })}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        minHeight: ROW_HEIGHT,
+        marginHorizontal: 4,
+        marginTop: 6,
+        paddingLeft: 2,
+        paddingRight: 8,
+        borderRadius: 6,
+        gap: 4,
+      }}
+    >
+      <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}>
+        <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
+      </View>
+      <Text numberOfLines={1} style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+        {name}
+      </Text>
+      {row.hasChildren ? null : <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{t("emptyGroup")}</Text>}
+    </HoverPressable>
+  );
 }
 
 function Row({

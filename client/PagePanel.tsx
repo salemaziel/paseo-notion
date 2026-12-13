@@ -1,8 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { openExternalUrl, type PluginWorkspacePanelProps, useTabState, useTranslation } from "@getpaseo/plugin/client";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { type PluginWorkspacePanelProps, useTabState, useTranslation } from "@getpaseo/plugin/client";
+import { openLink } from "./link";
+import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { Fragment, type ReactNode, useCallback, useEffect, useState } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
 import type { RichItem } from "../shared/edit";
@@ -15,11 +16,13 @@ import { useEditor } from "./editor";
 import { SANS } from "./look";
 import { messages } from "./messages";
 import { HoverPressable, IconButton, NodeIcon, Notice, useValueText } from "./parts";
+import { sessionKey, useAnyPending } from "./session";
 import { goBack, navigate, restore, usePlace } from "./store";
 import { hasTextSelection } from "./web";
 
 const tabSchema = z.object({ id: z.string().nullable(), space: z.string().nullable().default(null) });
 type Colors = PluginTheme["colors"];
+type Unsaved = { count: number; retry(): void };
 
 export interface PageActions {
   openSettings(): void;
@@ -42,6 +45,17 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
   const refreshIndex = useRefreshIndex(space);
   const node = id ? byId.get(id) : undefined;
   const { t } = useTranslation(messages);
+
+  // Unsaved changes stay with each page this tab has shown, so closing the tab with any asks first.
+  const shown = useRef(new Set<string>());
+  useEffect(() => {
+    if (id) shown.current.add(sessionKey(space, id));
+  }, [space, id]);
+  const modified = useAnyPending(shown.current);
+  useEffect(() => {
+    tab.setModified(modified);
+  }, [modified, tab.setModified]);
+  useEffect(() => () => tab.setModified(false), [tab.setModified]);
 
   useEffect(() => {
     if (!place && saved.id) restore(workspaceId, { space: saved.space, id: saved.id });
@@ -122,7 +136,7 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
           top={top}
           open={open}
           lookup={lookup}
-          renderToolbar={(url, refresh, refreshing) => (
+          renderToolbar={(url, refresh, refreshing, unsaved) => (
             <Toolbar
               colors={colors}
               workspaceId={workspaceId}
@@ -132,6 +146,7 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
               open={open}
               onRefresh={refresh}
               refreshing={refreshing}
+              unsaved={unsaved}
             />
           )}
         />
@@ -161,12 +176,25 @@ function PageView({
   top: number;
   open(id: string): void;
   lookup(id: string): NotionNode | undefined;
-  renderToolbar(url: string | undefined, refresh: () => void, refreshing: boolean): ReactNode;
+  renderToolbar(url: string | undefined, refresh: () => void, refreshing: boolean, unsaved: Unsaved): ReactNode;
 }) {
   const colors = theme.colors;
   const page = useNotionPage(space, id);
   const editor = useEditor(space, id);
   const { t } = useTranslation(messages);
+  const toast = useToast();
+  // A reload shows what Notion has and drops unsaved changes, so with any it takes a second press.
+  const refreshArmedUntil = useRef(0);
+  const refresh = () => {
+    if (editor.unsaved > 0 && Date.now() > refreshArmedUntil.current) {
+      refreshArmedUntil.current = Date.now() + 5_000;
+      toast.show(t("refreshDiscards", { count: editor.unsaved }), { variant: "warning" });
+      return;
+    }
+    refreshArmedUntil.current = 0;
+    editor.discard();
+    void page.refetch();
+  };
   const body = (() => {
     if (page.isPending) return <Notice colors={colors} busy title={t("loadingPage")} />;
     if (page.isError) {
@@ -188,7 +216,12 @@ function PageView({
   })();
   return (
     <>
-      {renderToolbar(page.data?.url, () => void page.refetch(), page.isFetching && !page.isPending)}
+      {renderToolbar(
+        page.data?.url,
+        refresh,
+        page.isFetching && !page.isPending,
+        { count: editor.unsaved, retry: editor.retry },
+      )}
       <ScrollView style={{ flex: 1 }} contentContainerStyle={[column, { paddingTop: top, paddingBottom: 64, flexGrow: 1 }]}>
         <Header
           colors={colors}
@@ -213,6 +246,7 @@ function Toolbar({
   open,
   onRefresh,
   refreshing,
+  unsaved,
 }: {
   colors: Colors;
   workspaceId: string;
@@ -222,6 +256,8 @@ function Toolbar({
   open(id: string): void;
   onRefresh(): void;
   refreshing: boolean;
+  /** Absent on database pages, which are read-only. */
+  unsaved?: Unsaved;
 }) {
   const { t } = useTranslation(messages);
   return (
@@ -267,13 +303,24 @@ function Toolbar({
           </Fragment>
         ))}
       </ScrollView>
+      {unsaved?.count ? (
+        <HoverPressable
+          colors={colors}
+          onPress={unsaved.retry}
+          accessibilityLabel={`${t("unsaved", { count: unsaved.count })}, ${t("retry")}`}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, height: 26, borderRadius: 6 }}
+        >
+          <Text style={{ fontSize: 13, color: colors.statusDanger }}>{t("unsaved", { count: unsaved.count })}</Text>
+          <Text style={{ fontSize: 13, color: colors.foreground }}>{t("retry")}</Text>
+        </HoverPressable>
+      ) : null}
       <IconButton colors={colors} name="RotateCw" label={t("refresh")} busy={refreshing} onPress={onRefresh} />
       <IconButton
         colors={colors}
         name="ExternalLink"
         label={t("openInNotion")}
         disabled={!url}
-        onPress={() => url && void openExternalUrl(url)}
+        onPress={() => url && openLink(url)}
       />
     </View>
   );

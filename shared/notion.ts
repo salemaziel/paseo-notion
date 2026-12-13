@@ -1,21 +1,41 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { EDITABLE_TYPES } from "./edit";
 
-export const connection = defineSettings({
-  id: "connection",
-  scope: "host",
-  version: 2,
-  // One internal integration token per Notion workspace; the first opens when none was picked.
-  schema: z.object({ tokens: z.array(z.string()).default([]) }),
-  migrate: (values) => {
-    const token = String((values as { token?: unknown }).token ?? "").trim();
-    return { tokens: token ? [token] : [] };
-  },
-});
+// Notion IDs, dashed or not; checked because they go into request paths.
+const notionId = z.string().regex(/^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i);
 
 /** A workspace's token hash; null means the first token. A hash whose token was removed is rejected. */
 const space = z.string().nullable();
+
+const tokenSummary = z.object({
+  id: z.string(),
+  name: z.string().nullable(),
+  lastFour: z.string(),
+  error: z.string().optional(),
+});
+export type NotionTokenSummary = z.infer<typeof tokenSummary>;
+
+export const listTokensRpc = defineRpc({
+  name: "notion.tokens.list",
+  input: z.object({}),
+  output: z.array(tokenSummary),
+});
+
+export const addTokenRpc = defineRpc({
+  name: "notion.tokens.add",
+  input: z.object({ token: z.string().trim().min(1) }),
+  output: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("added"), token: tokenSummary }),
+    z.object({ status: z.literal("duplicate"), id: z.string() }),
+  ]),
+});
+
+export const removeTokenRpc = defineRpc({
+  name: "notion.tokens.remove",
+  input: z.object({ id: z.string().min(1) }),
+  output: z.object({ removed: z.boolean() }),
+});
 
 export const workspacesRpc = defineRpc({
   name: "notion.workspaces",
@@ -61,6 +81,8 @@ export const indexRpc = defineRpc({
       builtAt: z.string(),
       refreshing: z.boolean(),
     }),
+    /** The first tree for this token is still being built; ask again shortly. */
+    z.object({ status: z.literal("building"), space: z.string() }),
     z.object({ status: z.literal("no-token") }),
     /** `space` named a workspace whose token was removed. */
     z.object({ status: z.literal("workspace-removed") }),
@@ -69,7 +91,7 @@ export const indexRpc = defineRpc({
 
 export const pageRpc = defineRpc({
   name: "notion.page",
-  input: z.object({ space, id: z.string() }),
+  input: z.object({ space, id: notionId }),
   output: z.object({
     id: z.string(),
     title: z.string(),
@@ -104,8 +126,6 @@ export const databaseRpc = defineRpc({
 });
 export type NotionDatabase = z.infer<typeof databaseRpc.output>;
 
-// Notion IDs, dashed or not; checked because they go into request paths.
-const notionId = z.string().regex(/^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i);
 const annotations = z.object({
   bold: z.boolean(),
   italic: z.boolean(),
@@ -127,29 +147,52 @@ const richText = z.array(
   ]),
 );
 const editable = z.enum(EDITABLE_TYPES);
+const blockIcon = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("emoji"), emoji: z.string() }),
+  z.object({ type: z.literal("external"), external: z.object({ url: z.string().url() }) }),
+  z.object({ type: z.literal("custom_emoji"), custom_emoji: z.object({ id: z.string() }) }),
+]);
 
 const blockChange = z.discriminatedUnion("op", [
   z.object({ op: z.literal("text"), blockId: notionId, type: editable, richText }),
   z.object({ op: z.literal("check"), blockId: notionId, checked: z.boolean() }),
-  // Adds a block at the end of `parentId`, or after `afterId`. With `removeId` it stands in for that
-  // block, which is how a block moves or changes type: Notion's API can do neither in place.
+  // Adds a block at the end of `parentId`, after `afterId`, or first with `atStart`. With `removeId` it stands
+  // in for that block, which is how a block moves or changes type: Notion's API can do neither in place.
   z.object({
     op: z.literal("insert"),
     parentId: notionId,
     afterId: notionId.optional(),
+    atStart: z.boolean().optional(),
     type: editable,
     richText,
     removeId: notionId.optional(),
-    props: z.object({ color: z.string(), checked: z.boolean(), language: z.string(), emoji: z.string() }).partial().optional(),
+    props: z
+      .object({
+        color: z.string(),
+        checked: z.boolean(),
+        language: z.string(),
+        /** Headings that fold their children. */
+        toggleable: z.boolean(),
+        /** Callout icons; Notion-hosted files are not here because their URLs expire. */
+        icon: blockIcon,
+        /** Code block captions. */
+        caption: richText,
+      })
+      .partial()
+      .optional(),
   }),
   z.object({ op: z.literal("delete"), blockId: notionId }),
   z.object({ op: z.literal("title"), richText, title: z.string() }),
 ]);
 export type BlockChange = z.infer<typeof blockChange>;
+export type BlockIcon = z.infer<typeof blockIcon>;
 
 export const editRpc = defineRpc({
   name: "notion.edit",
   input: z.object({ space, pageId: notionId, change: blockChange }),
-  /** The block as Notion saved it; null for deletes and title changes. */
-  output: z.object({ block: z.unknown().nullable() }),
+  /**
+   * The block as Notion saved it; null for deletes and title changes. `removeFailed` is set when an
+   * insert made its block but could not delete the one it replaces, which still needs deleting.
+   */
+  output: z.object({ block: z.unknown().nullable(), removeFailed: z.string().optional() }),
 });

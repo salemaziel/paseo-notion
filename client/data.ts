@@ -1,12 +1,60 @@
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { databaseRpc, indexRpc, type NotionNode, pageRpc, workspacesRpc } from "../shared/notion";
+import {
+  addTokenRpc,
+  databaseRpc,
+  indexRpc,
+  listTokensRpc,
+  type NotionNode,
+  pageRpc,
+  removeTokenRpc,
+  workspacesRpc,
+} from "../shared/notion";
 import { childrenByParent } from "../shared/tree";
 import { messages } from "./messages";
+import { pendingSession } from "./session";
 
 const indexKey = (space: string | null) => ["notion", "index", space];
 const NO_NODES: NotionNode[] = [];
+
+// A loaded page can hold edits Notion has not saved yet; reloading it would drop them, so only pages that failed reload.
+const afterTokenChange = {
+  queryKey: ["notion"],
+  predicate: (query: { queryKey: readonly unknown[]; state: { status: string } }) =>
+    query.queryKey[1] !== "page" || query.state.status === "error",
+};
+
+export function useNotionTokens() {
+  const load = useRpc(listTokensRpc);
+  return useQuery({
+    queryKey: ["notion", "tokens"],
+    queryFn: () => load({}),
+    staleTime: 60_000,
+  });
+}
+
+export function useAddToken() {
+  const run = useRpc(addTokenRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (token: string) => run({ token }),
+    onSuccess: async (result) => {
+      if (result.status === "added") await client.invalidateQueries(afterTokenChange);
+    },
+  });
+}
+
+export function useRemoveToken() {
+  const run = useRpc(removeTokenRpc);
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => run({ id }),
+    onSuccess: async () => {
+      await client.invalidateQueries(afterTokenChange);
+    },
+  });
+}
 
 export function useWorkspaces() {
   const load = useRpc(workspacesRpc);
@@ -27,8 +75,11 @@ export function useNotionIndex(space: string | null) {
     queryKey: indexKey(space),
     queryFn: () => load({ space, refresh: false }),
     staleTime: 30_000,
-    // The daemon rebuilds a stale tree in the background; poll briefly until it lands.
-    refetchInterval: (state) => (state.state.data?.status === "ready" && state.state.data.refreshing ? 3_000 : 60_000),
+    // The daemon builds the tree in the background, the first one included; poll briefly until it lands.
+    refetchInterval: (state) => {
+      const data = state.state.data;
+      return data?.status === "building" || (data?.status === "ready" && data.refreshing) ? 3_000 : 60_000;
+    },
   });
   const nodes = query.data?.status === "ready" ? query.data.nodes : NO_NODES;
   const byId = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
@@ -49,8 +100,11 @@ export const pageKey = (space: string | null, id: string) => ["notion", "page", 
 
 export function useNotionPage(space: string | null, id: string) {
   const load = useRpc(pageRpc);
+  // A page left with changes not yet saved shows them again instead of reloading over them.
+  const kept = pendingSession(space, id);
   return useQuery({ queryKey: pageKey(space, id), queryFn: () => load({ space, id }),
-    staleTime: 30_000,
+    staleTime: kept ? Infinity : 30_000,
+    initialData: () => kept?.data,
     // Edits live in this data under local block IDs; a reload behind the user's back would close the block being typed in.
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
