@@ -20,7 +20,11 @@ import { sessionKey, useAnyPending } from "./session";
 import { goBack, navigate, restore, usePlace } from "./store";
 import { hasTextSelection } from "./web";
 
-const tabSchema = z.object({ id: z.string().nullable(), space: z.string().nullable().default(null) });
+const tabSchema = z.object({
+  id: z.string().nullable(),
+  space: z.string().nullable().default(null),
+  kind: z.enum(["page", "database"]).optional(),
+});
 type Colors = PluginTheme["colors"];
 type Unsaved = { count: number; retry(): void };
 
@@ -44,6 +48,8 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
   const client = useQueryClient();
   const refreshIndex = useRefreshIndex(space);
   const node = id ? byId.get(id) : undefined;
+  const savedKind = saved.id === id && saved.space === space ? saved.kind : undefined;
+  const kind = node?.kind ?? place?.kind ?? savedKind;
   const { t } = useTranslation(messages);
 
   // Unsaved changes stay with each page this tab has shown, so closing the tab with any asks first.
@@ -58,14 +64,26 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
   useEffect(() => () => tab.setModified(false), [tab.setModified]);
 
   useEffect(() => {
-    if (!place && saved.id) restore(workspaceId, { space: saved.space, id: saved.id });
-    else if (place && (place.id !== saved.id || place.space !== saved.space)) setSaved({ id: place.id, space: place.space });
-  }, [place, saved.id, saved.space, setSaved, workspaceId]);
+    if (!place && saved.id) restore(workspaceId, { space: saved.space, id: saved.id, kind: saved.kind });
+    else if (place && (place.id !== saved.id || place.space !== saved.space || (kind && kind !== saved.kind))) {
+      setSaved({ id: place.id, space: place.space, ...(kind ? { kind } : {}) });
+    } else if (!place && saved.id && kind && kind !== saved.kind) {
+      setSaved({ id: saved.id, space: saved.space, kind });
+    }
+  }, [place, saved.id, saved.space, saved.kind, kind, setSaved, workspaceId]);
 
   // Links inside a page stay in its workspace.
   const open = useCallback(
-    (target: string) => navigate(workspaceId, { space, id: resolveTarget(byId, nodes, target) }, id ? { space, id } : null),
-    [workspaceId, byId, nodes, id, space],
+    (target: string) => {
+      const targetId = resolveTarget(byId, nodes, target);
+      const targetKind = byId.get(targetId)?.kind;
+      navigate(
+        workspaceId,
+        { space, id: targetId, ...(targetKind ? { kind: targetKind } : {}) },
+        id ? { space, id, ...(kind ? { kind } : {}) } : null,
+      );
+    },
+    [workspaceId, byId, nodes, id, space, kind],
   );
   const lookup = useCallback((target: string) => byId.get(resolveTarget(byId, nodes, target)), [byId, nodes]);
 
@@ -96,16 +114,21 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
   const top = layout.compact ? 32 : 80;
   const column = { width: "100%", maxWidth: 708 + padding * 2, alignSelf: "center", paddingHorizontal: padding } as const;
 
+  // When restoring a tab whose kind is not yet known, wait for the tree index instead of sending a database ID to pageRpc.
+  const resolvingKind = !kind && !node && (query.isPending || query.data?.status === "building");
+
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
-      {node?.kind === "database" ? (
+      {resolvingKind ? (
+        <Notice colors={colors} busy title={t("loadingPage")} />
+      ) : kind === "database" ? (
         <>
           <Toolbar
             colors={colors}
             workspaceId={workspaceId}
             canGoBack={!!place?.back.length}
             trail={ancestry(byId, id)}
-            url={node.url}
+            url={node?.url}
             open={open}
             onRefresh={() => {
               refreshIndex.mutate();
@@ -121,7 +144,7 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
             padding={padding}
             top={top}
             open={open}
-            header={<Header colors={colors} node={node} title={node.title} />}
+            header={<Header colors={colors} node={node} title={node?.title ?? ""} />}
           />
         </>
       ) : (

@@ -129,7 +129,7 @@ export function createExplorer(actions: ExplorerActions) {
               colors={colors}
               active={item.node.id === activeId}
               expanded={expanded.has(item.node.id)}
-              onOpen={() => actions.openPage(workspaceId, { space, id: item.node.id })}
+              onOpen={() => actions.openPage(workspaceId, { space, id: item.node.id, kind: item.node.kind })}
               onToggle={() => toggle(item.node.id)}
             />
           )}

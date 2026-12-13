@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 export interface Spot {
   space: string | null;
   id: string;
+  kind?: "page" | "database";
 }
 
 /** What the page tab of one workspace shows, with the pages to go back to. */
@@ -25,15 +26,19 @@ const subscribe = (listener: () => void) => {
 export function navigate(workspaceId: string, to: Spot, from?: Spot | null) {
   const current = places.get(workspaceId);
   if ((current ?? from)?.id === to.id) return;
-  const back = current ? [...current.back, { space: current.space, id: current.id }] : from ? [from] : [];
-  places.set(workspaceId, { space: to.space, id: to.id, back: back.slice(-50) });
+  const back = current
+    ? [...current.back, { space: current.space, id: current.id, ...(current.kind ? { kind: current.kind } : {}) }]
+    : from
+      ? [from]
+      : [];
+  places.set(workspaceId, { space: to.space, id: to.id, ...(to.kind ? { kind: to.kind } : {}), back: back.slice(-50) });
   emit();
 }
 
 /** Seeds the place from a restored tab so the Explorer can highlight it, without adding history. */
 export function restore(workspaceId: string, spot: Spot) {
   if (places.has(workspaceId)) return;
-  places.set(workspaceId, { space: spot.space, id: spot.id, back: [] });
+  places.set(workspaceId, { space: spot.space, id: spot.id, ...(spot.kind ? { kind: spot.kind } : {}), back: [] });
   emit();
 }
 
