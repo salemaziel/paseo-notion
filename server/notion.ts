@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BlockChange, DatabaseCell, NotionDatabase, NotionNode, NotionPage, PropertyValue } from "../shared/notion";
@@ -14,6 +14,7 @@ const VERSION = "2026-03-11";
 const CACHE_DIR = join(homedir(), ".cache", "paseo-notion");
 const cacheFile = (tokenHash: string) => join(CACHE_DIR, `index-${tokenHash}.json`);
 const INDEX_STALE_MS = 10 * 60_000;
+const NAME_CACHE_MS = 30 * 60_000;
 // File and image URLs in block payloads are signed for one hour.
 const PAGE_CACHE_MS = 45 * 60_000;
 const PAGE_CACHE_LIMIT = 50;
@@ -120,11 +121,13 @@ interface IndexFile {
 // Keyed by token hash, one entry per workspace.
 const indexes = new Map<string, IndexFile>();
 const builds = new Map<string, Promise<IndexFile>>();
+/** Builds whose token was removed while they were in flight; they must not write back to memory or disk. */
+const cancelledBuilds = new WeakSet<Promise<IndexFile>>();
 /** Why the last build failed, for a token with no tree yet; the next request reports it once. */
 const buildErrors = new Map<string, Error>();
 /** How long a request waits for a build before answering that it is still building. Paseo gives up on a plugin request after 30 seconds. */
 const BUILD_WAIT_MS = 20_000;
-const names = new Map<string, string | null>();
+const names = new Map<string, { name: string | null; at: number }>();
 
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 16);
 
@@ -133,23 +136,33 @@ export async function verifyToken(token: string) {
   const me = await notion(token, "/users/me");
   const id = hashToken(token);
   const name = me.bot?.workspace_name || me.name || null;
-  names.set(id, name);
+  names.set(id, { name, at: Date.now() });
   return { id, name };
 }
 
 /** The workspace a token belongs to, named as Notion's workspace switcher names it. */
 export async function describeWorkspace(token: string) {
   const id = hashToken(token);
-  if (!names.has(id)) {
+  const cached = names.get(id);
+  if (!cached || Date.now() - cached.at >= NAME_CACHE_MS) {
     try {
       const me = await notion(token, "/users/me");
-      names.set(id, me.bot?.workspace_name || me.name || null);
+      const name = me.bot?.workspace_name || me.name || null;
+      names.set(id, { name, at: Date.now() });
+      return { id, name };
     } catch (error) {
-      // Not cached, so a fixed network or a replaced token shows its name next time.
+      // Keep a stale cached name on transient failures; uncached errors stay uncached so the next call retries.
+      if (cached) return { id, name: cached.name };
       return { id, name: null, error: (error as Error).message };
     }
   }
-  return { id, name: names.get(id) ?? null };
+  return { id, name: cached.name };
+}
+
+async function writeCache(tokenHash: string, index: IndexFile) {
+  await mkdir(CACHE_DIR, { recursive: true, mode: 0o700 });
+  await chmod(CACHE_DIR, 0o700);
+  await writeFile(cacheFile(tokenHash), JSON.stringify(index), { mode: 0o600 });
 }
 
 async function loadCache(tokenHash: string): Promise<IndexFile | null> {
@@ -223,17 +236,21 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
   const tokenHash = hashToken(token);
   let build = builds.get(tokenHash);
   if (!build) {
-    build = buildIndex(token, fresh ? {} : (indexes.get(tokenHash)?.blockParents ?? {}))
+    const current = buildIndex(token, fresh ? {} : (indexes.get(tokenHash)?.blockParents ?? {}))
       .then(async (next) => {
+        if (cancelledBuilds.has(current)) return next;
         indexes.set(tokenHash, next);
-        await mkdir(CACHE_DIR, { recursive: true });
-        await writeFile(cacheFile(tokenHash), JSON.stringify(next), { mode: 0o600 });
+        await writeCache(tokenHash, next);
         return next;
       })
-      .finally(() => builds.delete(tokenHash));
-    builds.set(tokenHash, build);
+      .finally(() => {
+        if (builds.get(tokenHash) === current) builds.delete(tokenHash);
+      });
+    build = current;
+    builds.set(tokenHash, current);
     buildErrors.delete(tokenHash);
-    build.catch((error: Error) => {
+    current.catch((error: Error) => {
+      if (cancelledBuilds.has(current)) return;
       if (!indexes.has(tokenHash)) buildErrors.set(tokenHash, error);
       console.error("Building the Notion tree failed", error);
     });
@@ -245,11 +262,19 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
 export async function forgetOtherWorkspaces(tokens: string[]) {
   const keep = new Set(tokens.map(hashToken));
   for (const tokenHash of indexes.keys()) if (!keep.has(tokenHash)) indexes.delete(tokenHash);
+  for (const tokenHash of names.keys()) if (!keep.has(tokenHash)) names.delete(tokenHash);
+  for (const [tokenHash, build] of builds) {
+    if (!keep.has(tokenHash)) {
+      cancelledBuilds.add(build);
+      builds.delete(tokenHash);
+      buildErrors.delete(tokenHash);
+    }
+  }
   forgetBuckets(keep);
-  // shortcut: a build still running for a removed token writes its file afterwards; the next settings change or plugin start deletes it.
   const files = await readdir(CACHE_DIR).catch(() => [] as string[]);
   const stale = files.filter((file) => /^index(-[0-9a-f]{16})?\.json$/.test(file) && !keep.has(file.slice(6, 22)));
   await Promise.all(stale.map((file) => rm(join(CACHE_DIR, file), { force: true })));
+  if (keep.size === 0) await rmdir(CACHE_DIR).catch(() => {});
 }
 
 /**
@@ -475,8 +500,13 @@ export async function editPage(
     case "title": {
       // The title property's ID is always "title", whatever a database names it.
       await notion(token, `/pages/${pageId}`, { properties: { title: { title: change.richText } } }, "PATCH");
-      const node = indexes.get(hashToken(token))?.nodes.find((item) => item.id === pageId);
-      if (node) node.title = change.title;
+      const tokenHash = hashToken(token);
+      const index = indexes.get(tokenHash);
+      const node = index?.nodes.find((item) => item.id === pageId);
+      if (index && node) {
+        node.title = change.title;
+        await writeCache(tokenHash, index).catch((error) => console.error("Saving renamed title to cache failed", error));
+      }
       return { block: null };
     }
   }
