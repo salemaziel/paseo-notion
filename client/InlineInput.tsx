@@ -16,6 +16,9 @@ export interface InputKeys {
   insert(type: EditableType): void;
 }
 
+// React Native 0.89 removed `blurOnSubmit` from TextInput's props, so it goes in untyped.
+const webSubmit = (blurOnSubmit: boolean) => ({ blurOnSubmit }) as object;
+
 /**
  * Edits text where it is shown, as Markdown so its formatting can be seen and changed. A hidden copy
  * of the text sizes the box, so the input grows and shrinks with it. Enter finishes (Shift+Enter
@@ -99,6 +102,9 @@ export function InlineInput({
           autoFocus
           multiline
           submitBehavior={breakOnEnter ? "newline" : "blurAndSubmit"}
+          // React Native reads `submitBehavior`; react-native-web, which the desktop and web apps use, reads
+          // only `blurOnSubmit`. Without it, Enter in a multiline input adds a line instead of submitting.
+          {...webSubmit(!breakOnEnter)}
           value={text}
           selection={caret}
           onChangeText={(next) => {
