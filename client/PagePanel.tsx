@@ -67,8 +67,6 @@ function PagePanel({ theme, layout, workspaceId, tab, actions }: PluginWorkspace
     if (!place && saved.id) restore(workspaceId, { space: saved.space, id: saved.id, kind: saved.kind });
     else if (place && (place.id !== saved.id || place.space !== saved.space || (kind && kind !== saved.kind))) {
       setSaved({ id: place.id, space: place.space, ...(kind ? { kind } : {}) });
-    } else if (!place && saved.id && kind && kind !== saved.kind) {
-      setSaved({ id: saved.id, space: saved.space, kind });
     }
   }, [place, saved.id, saved.space, saved.kind, kind, setSaved, workspaceId]);
 

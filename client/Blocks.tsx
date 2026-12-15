@@ -863,10 +863,12 @@ function ImageBlock({ url, caption, external }: { url: string; caption?: RichIte
   const [revealed, setRevealed] = useState(false);
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const show = !external || loadExternalImages || revealed;
+  // Notion-hosted images get a newly signed URL on every reload; only a different outside image starts over.
   useEffect(() => {
+    if (!external) return;
     setRevealed(false);
     setSize(null);
-  }, [url]);
+  }, [url, external]);
   return (
     <View style={{ paddingVertical: 8 }}>
       {show ? (

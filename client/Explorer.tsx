@@ -1,6 +1,6 @@
 import { type PluginWorkspacePanelProps, useSettings, useTabState, useTranslation } from "@getpaseo/plugin/client";
 import { FlatList, Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { NO_GROUPS, groupSettings } from "../shared/settings";
@@ -72,11 +72,17 @@ export function createExplorer(actions: ExplorerActions) {
       // Only a newly shown page should expand its ancestors, not a manual collapse.
     }, [activeId, byId, branches.ready, groupState.status]);
 
-    // Drop expanded IDs for deleted/unshared pages and collapsed keys for removed groups.
+    // Drop expanded IDs for deleted/unshared pages and collapsed keys for removed groups. The first tree
+    // this view gets may be an old copy from disk that lacks newer pages, and a rebuild can fail and leave
+    // it, so only a tree built after that one counts.
+    const builtAt = query.data?.status === "ready" ? query.data.builtAt : null;
+    const firstBuiltAt = useRef<string | null>(null);
+    if (builtAt && firstBuiltAt.current === null) firstBuiltAt.current = builtAt;
+    const settled = query.data?.status === "ready" && !query.data.refreshing && builtAt !== firstBuiltAt.current;
     useEffect(() => {
-      if (query.data?.status !== "ready" || !branches.ready || groupState.status !== "ready") return;
+      if (!settled || !branches.ready || groupState.status !== "ready") return;
       branches.prune(new Set(byId.keys()), new Set(filed.groups.map((group) => group.id)));
-    }, [query.data?.status, byId, branches.ready, groupState.status, filed.groups]);
+    }, [settled, byId, branches.ready, groupState.status, filed.groups]);
 
     const rows = useMemo<ExplorerRow[]>(() => {
       if (search.trim()) return searchRows(nodes, search);
