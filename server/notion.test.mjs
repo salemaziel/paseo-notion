@@ -192,7 +192,8 @@ test("forgetOtherWorkspaces cancels an in-flight build and removes the empty cac
     await searchStarted;
     await forgetOtherWorkspaces([]);
     releaseSearch();
-    await pending;
+    // The cancelled build stops at its next step instead of finishing for a token that is gone.
+    await assert.rejects(pending, /cancelled/);
 
     const cacheDirPath = join(dir, "paseo-notion");
     await assert.rejects(() => access(join(cacheDirPath, `index-${hashToken(token)}.json`)));
@@ -221,11 +222,13 @@ test("verifyToken and describeWorkspace cache workspace names", async () => {
   });
 });
 
-test("getPage stops recursing past the block depth cap", async () => {
+test("getPage loads a long, deeply nested page whole", async () => {
   await withEnv(async () => {
-    const token = "ntn_test_depth_1";
+    const token = "ntn_test_long_1";
     const pageId = "99999999-9999-9999-9999-999999999999";
-    let childCalls = 0;
+    const TOP = 1_250;
+    const DEPTH = 10;
+    const toggle = (id, has_children) => ({ id, type: "toggle", has_children, toggle: { rich_text: [] } });
     globalThis.fetch = async (url) => {
       const path = String(url).replace("https://api.notion.com/v1", "");
       if (path === `/pages/${pageId}`) {
@@ -233,23 +236,64 @@ test("getPage stops recursing past the block depth cap", async () => {
           id: pageId,
           object: "page",
           last_edited_time: "2026-12-10T00:00:00.000Z",
-          url: "https://notion.so/deep",
-          properties: { title: { type: "title", title: [{ plain_text: "Deep" }] } },
+          url: "https://notion.so/long",
+          properties: { title: { type: "title", title: [{ plain_text: "Long" }] } },
         });
       }
-      if (path.endsWith("/children?page_size=100")) {
-        const next = `depth-${++childCalls}`;
-        return jsonResponse({
-          results: [{ id: next, type: "toggle", has_children: true, toggle: { rich_text: [] } }],
-          has_more: false,
-        });
+      const match = path.match(/^\/blocks\/([^/]+)\/children\?page_size=100(?:&start_cursor=(\d+))?$/);
+      if (!match) throw new Error(`Unexpected fetch: ${path}`);
+      const [, parent, cursor] = match;
+      if (parent === pageId) {
+        // 1,250 top-level blocks in pages of 100; the first one nests 10 levels deep.
+        const start = Number(cursor ?? 0);
+        const end = Math.min(start + 100, TOP);
+        const results = [];
+        for (let i = start; i < end; i++) results.push(toggle(`top-${i}`, i === 0));
+        return jsonResponse({ results, has_more: end < TOP, next_cursor: end < TOP ? String(end) : null });
       }
-      throw new Error(`Unexpected fetch: ${path}`);
+      const level = parent === "top-0" ? 1 : Number(parent.slice(6)) + 1;
+      return jsonResponse({ results: [toggle(`level-${level}`, level < DEPTH)], has_more: false });
     };
 
     const page = await getPage(token, pageId);
-    assert.equal(page.title, "Deep");
-    // Depth 0..6 = 7 levels fetched; stops instead of recursing forever.
-    assert.equal(childCalls, 7);
+    assert.equal(page.blocks.length, TOP);
+    assert.equal(page.blocks.at(-1).id, `top-${TOP - 1}`);
+    let depth = 0;
+    for (let block = page.blocks[0]; block.children?.length; block = block.children[0]) depth++;
+    assert.equal(depth, DEPTH);
+  });
+});
+
+test("describeWorkspace answers a stale name at once and reports a revoked token", async () => {
+  await withEnv(async () => {
+    const token = "ntn_test_name_2";
+    let status = 200;
+    let releaseRefresh = () => {};
+    globalThis.fetch = async (url) => {
+      const path = String(url).replace("https://api.notion.com/v1", "");
+      if (path !== "/users/me") throw new Error(`Unexpected fetch: ${path}`);
+      if (status === 200) return jsonResponse({ bot: { workspace_name: "Acme Workspace" } });
+      await new Promise((resolve) => {
+        releaseRefresh = resolve;
+      });
+      return jsonResponse({ message: "API token is invalid." }, status);
+    };
+    await verifyToken(token);
+
+    const realNow = Date.now;
+    Date.now = () => realNow() + 31 * 60_000;
+    try {
+      status = 401;
+      // The refresh is held open; the stale name still answers without waiting for it.
+      const stale = await describeWorkspace(token);
+      assert.deepEqual(stale, { id: hashToken(token), name: "Acme Workspace" });
+      releaseRefresh();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const revoked = await describeWorkspace(token);
+      assert.equal(revoked.name, "Acme Workspace");
+      assert.match(revoked.error, /401/);
+    } finally {
+      Date.now = realNow;
+    }
   });
 });

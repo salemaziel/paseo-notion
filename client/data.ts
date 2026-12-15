@@ -7,6 +7,7 @@ import {
   indexRpc,
   listTokensRpc,
   type NotionNode,
+  type NotionPage,
   pageRpc,
   removeTokenRpc,
   workspacesRpc,
@@ -97,12 +98,24 @@ export function useRefreshIndex(space: string | null) {
 }
 
 export const pageKey = (space: string | null, id: string) => ["notion", "page", space, id];
+/** How long to wait before asking again for a page that is still loading. */
+const PAGE_POLL_MS = 2_000;
 
 export function useNotionPage(space: string | null, id: string) {
   const load = useRpc(pageRpc);
   // A page left with changes not yet saved shows them again instead of reloading over them.
   const kept = pendingSession(space, id);
-  return useQuery({ queryKey: pageKey(space, id), queryFn: () => load({ space, id }),
+  return useQuery({
+    queryKey: pageKey(space, id),
+    // A long page keeps loading on the daemon after a request answers `loading`, so this asks again until it is there.
+    queryFn: async ({ signal }): Promise<NotionPage> => {
+      for (;;) {
+        const answer = await load({ space, id });
+        if (!("status" in answer)) return answer;
+        await new Promise((resolve) => setTimeout(resolve, PAGE_POLL_MS));
+        if (signal.aborted) throw new Error("Loading the page was cancelled");
+      }
+    },
     staleTime: kept ? Infinity : 30_000,
     initialData: () => kept?.data,
     // Edits live in this data under local block IDs; a reload behind the user's back would close the block being typed in.

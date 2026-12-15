@@ -89,22 +89,25 @@ export const indexRpc = defineRpc({
   ]),
 });
 
+const page = z.object({
+  id: z.string(),
+  title: z.string(),
+  /** The title as rich text, so editing it keeps its mentions and formatting. */
+  titleRich: z.array(z.unknown()),
+  icon: z.string().nullable(),
+  url: z.string(),
+  properties: z.array(value.extend({ name: z.string() })),
+  /** Notion block objects; blocks with children carry them in `children`. */
+  blocks: z.array(z.unknown()),
+});
+export type NotionPage = z.infer<typeof page>;
+
 export const pageRpc = defineRpc({
   name: "notion.page",
   input: z.object({ space, id: notionId }),
-  output: z.object({
-    id: z.string(),
-    title: z.string(),
-    /** The title as rich text, so editing it keeps its mentions and formatting. */
-    titleRich: z.array(z.unknown()),
-    icon: z.string().nullable(),
-    url: z.string(),
-    properties: z.array(value.extend({ name: z.string() })),
-    /** Notion block objects; blocks with children carry them in `children`. */
-    blocks: z.array(z.unknown()),
-  }),
+  /** A long page answers `loading` while it is still being listed; ask again shortly. */
+  output: z.union([page, z.object({ status: z.literal("loading") })]),
 });
-export type NotionPage = z.infer<typeof pageRpc.output>;
 
 const cell = value.extend({
   /** Select, status, and multi-select options with Notion's color names. */

@@ -72,11 +72,13 @@ export function createExplorer(actions: ExplorerActions) {
       // Only a newly shown page should expand its ancestors, not a manual collapse.
     }, [activeId, byId, branches.ready, groupState.status]);
 
-    // Drop expanded IDs for deleted/unshared pages and collapsed keys for removed groups.
+    // Drop expanded IDs for deleted/unshared pages and collapsed keys for removed groups. A tree that is
+    // still refreshing may be an old copy from disk that lacks newer pages, so it waits for the fresh one.
+    const settled = query.data?.status === "ready" && !query.data.refreshing;
     useEffect(() => {
-      if (query.data?.status !== "ready" || !branches.ready || groupState.status !== "ready") return;
+      if (!settled || !branches.ready || groupState.status !== "ready") return;
       branches.prune(new Set(byId.keys()), new Set(filed.groups.map((group) => group.id)));
-    }, [query.data?.status, byId, branches.ready, groupState.status, filed.groups]);
+    }, [settled, byId, branches.ready, groupState.status, filed.groups]);
 
     const rows = useMemo<ExplorerRow[]>(() => {
       if (search.trim()) return searchRows(nodes, search);
