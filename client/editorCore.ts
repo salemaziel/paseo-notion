@@ -100,7 +100,10 @@ const iconRequest = (icon: Block[string]): BlockIcon | undefined => {
   }
 };
 
-/** Pure editor controller backing `useEditor`, decoupled from React/Paseo hooks for unit testing. */
+/**
+ * The editor behind `useEditor`, free of React and Paseo hooks so tests can drive it. It reads `editing`,
+ * `epoch` and the counts once, so build a new one after each change instead of keeping one.
+ */
 export function createEditor(host: EditorHost): BlockEditor {
   const { space, session, editing, epoch, getPage: page, edit, onError, messages, setEditing, bumpEpoch, onTitleSaved } = host;
 

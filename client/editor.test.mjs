@@ -250,7 +250,7 @@ test("removing a local block whose insert failed drops its unsaved entries witho
   assert.equal(h.getPage().blocks.length, 1);
 });
 
-test("save reports pageNotLoaded error when page is missing and rename invalidates index on success", async () => {
+test("save reports pageNotLoaded when the page is missing and sends nothing", () => {
   const h = makeHarness([paragraph("b1", "first")], async () => ({ block: null }));
   const block = h.getPage().blocks[0];
 
@@ -259,23 +259,308 @@ test("save reports pageNotLoaded error when page is missing and rename invalidat
   assert.deepEqual(h.errors, ["saveFailed:pageNotLoaded"]);
   assert.equal(h.calls.length, 0);
   assert.equal(h.session.saving, 0);
+});
 
-  // Restore page and verify rename updates page data and calls onTitleSaved.
-  h.setPageData({
-    id: "page-1",
-    title: "Old",
-    titleRich: rich("Old"),
-    icon: null,
-    url: "https://notion.so/page-1",
-    lastEdited: "2026-12-15T00:00:00.000Z",
-    properties: [],
-    blocks: [block],
-  });
+test("rename updates the page and calls onTitleSaved once it saves", async () => {
+  const h = makeHarness([paragraph("b1", "first")], async () => ({ block: null }));
+
   h.editor().rename(rich("New Title"));
   await h.session.queue;
 
   assert.equal(h.getPage().title, "New Title");
-  assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].op, "title");
+  assert.deepEqual(
+    h.calls.map((change) => [change.op, change.title]),
+    [["title", "New Title"]],
+  );
   assert.equal(h.getTitleInvalidations(), 1);
+});
+
+test("a failed rename keeps the title unsaved, and retry sends the current title", async () => {
+  let fail = true;
+  const h = makeHarness([paragraph("b1", "first")], async () => {
+    if (fail) throw new Error("offline");
+    return { block: null };
+  });
+
+  h.editor().rename(rich("First try"));
+  await h.session.queue;
+  assert.equal(h.getTitleInvalidations(), 0);
+  assert.equal(h.session.unsaved.length, 1);
+
+  // A second failed rename leaves two title entries; retry sends the title once.
+  h.editor().rename(rich("Second try"));
+  await h.session.queue;
+  assert.equal(h.session.unsaved.length, 2);
+
+  fail = false;
+  h.editor().retry();
+  await h.session.queue;
+
+  assert.deepEqual(
+    h.calls.slice(2).map((change) => [change.op, change.title]),
+    [["title", "Second try"]],
+  );
+  assert.equal(h.getTitleInvalidations(), 1);
+  assert.equal(h.session.unsaved.length, 0);
+});
+
+test("discard drops changes already waiting, so retry sends nothing", async () => {
+  let fail = true;
+  const h = makeHarness([paragraph("b1", "first")], async () => {
+    if (fail) throw new Error("offline");
+    return { block: null };
+  });
+
+  h.editor().save(h.getPage().blocks[0], rich("unsaved"));
+  await h.session.queue;
+  assert.equal(h.session.unsaved.length, 1);
+
+  h.editor().discard();
+  assert.equal(h.session.unsaved.length, 0);
+  fail = false;
+  h.editor().retry();
+  await h.session.queue;
+  assert.equal(h.calls.length, 1);
+});
+
+const todo = (id, text, checked) => ({
+  id,
+  type: "to_do",
+  to_do: { rich_text: rich(text), checked, color: "default" },
+  parent: { type: "page_id", page_id: "page-1" },
+  has_children: false,
+});
+
+test("retry sends one text and one check per block, from what the page shows now", async () => {
+  let fail = true;
+  const h = makeHarness([paragraph("b1", "first"), todo("t1", "task", false)], async () => {
+    if (fail) throw new Error("offline");
+    return { block: null };
+  });
+
+  h.editor().save(h.getPage().blocks[0], rich("one"));
+  h.editor().save(h.getPage().blocks[0], rich("two"));
+  h.editor().check(h.getPage().blocks[1]);
+  h.editor().check(h.getPage().blocks[1]);
+  h.editor().check(h.getPage().blocks[1]);
+  await h.session.queue;
+  assert.equal(h.session.unsaved.length, 5);
+
+  fail = false;
+  h.editor().retry();
+  await h.session.queue;
+
+  const sent = h.calls.slice(5);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(
+    sent.map((change) => [change.op, change.blockId]),
+    [
+      ["text", "b1"],
+      ["check", "t1"],
+    ],
+  );
+  assert.equal(sent[0].richText[0].text.content, "two");
+  assert.equal(sent[1].checked, true);
+});
+
+test("retry resends a failed delete", async () => {
+  let fail = true;
+  const h = makeHarness([paragraph("b1", "first"), paragraph("b2", "second")], async () => {
+    if (fail) throw new Error("offline");
+    return { block: null };
+  });
+
+  h.editor().remove(h.getPage().blocks[1]);
+  await h.session.queue;
+  assert.equal(h.getEditing(), "b1");
+  assert.equal(h.session.unsaved.length, 1);
+
+  fail = false;
+  h.editor().retry();
+  await h.session.queue;
+  assert.deepEqual(h.calls.at(-1), { op: "delete", blockId: "b2" });
+  assert.equal(h.session.unsaved.length, 0);
+});
+
+test("a block removed while its insert was failing is never sent again", async () => {
+  let fail = true;
+  let release;
+  const h = makeHarness([paragraph("b1", "first")], async () => {
+    if (fail) {
+      await new Promise((resolve) => {
+        release = resolve;
+      });
+      throw new Error("offline");
+    }
+    return { block: { id: "notion-x" } };
+  });
+
+  h.editor().insertAfter(h.getPage().blocks[0]);
+  const added = h.getPage().blocks[1];
+  // Removed while the insert is still in flight: the delete waits on the local ID.
+  h.editor().remove(added);
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  await h.session.queue;
+  assert.equal(h.calls.length, 1);
+
+  fail = false;
+  h.editor().retry();
+  await h.session.queue;
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.session.unsaved.length, 0);
+});
+
+test("retry sends several new blocks in page order, each after the one above it", async () => {
+  let fail = true;
+  let made = 0;
+  const h = makeHarness([paragraph("b1", "first")], async ({ change }) => {
+    if (fail) throw new Error("offline");
+    return { block: change.op === "insert" ? { id: `notion-${++made}` } : null };
+  });
+
+  h.editor().insertAfter(h.getPage().blocks[0]);
+  h.editor().insertAfter(h.getPage().blocks[0]);
+  await h.session.queue;
+  const [, upper, lower] = h.getPage().blocks;
+  assert.equal(h.session.unsaved.length, 2);
+
+  fail = false;
+  h.editor().retry();
+  await h.session.queue;
+
+  const sent = h.calls.slice(2);
+  assert.deepEqual(
+    sent.map((change) => [change.op, change.afterId]),
+    [
+      ["insert", "b1"],
+      ["insert", "notion-1"],
+    ],
+  );
+  assert.equal(h.session.alias.get(upper.id), "notion-1");
+  assert.equal(h.session.alias.get(lower.id), "notion-2");
+});
+
+test("retrying a remake of a block that never reached Notion sends no removeId", async () => {
+  let fail = true;
+  const h = makeHarness([paragraph("b1", "first")], async ({ change }) => {
+    if (fail) throw new Error("offline");
+    return { block: change.op === "insert" ? { id: "notion-new" } : null };
+  });
+
+  h.editor().insertAfter(h.getPage().blocks[0]);
+  await h.session.queue;
+  const added = h.getPage().blocks[1];
+  assert.equal(h.editor().turnInto(added, "heading_1", rich("Heading")), true);
+  await h.session.queue;
+
+  fail = false;
+  h.editor().retry();
+  await h.session.queue;
+
+  const sent = h.calls.filter((change, i) => i > 0 && change.op === "insert");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, "heading_1");
+  assert.equal(sent[0].removeId, undefined);
+  assert.equal(sent[0].afterId, "b1");
+});
+
+const pageOrder = (blocks) => blocks.map((block) => [block.id, ...(block.children ?? []).map((child) => `  ${child.id}`)]).flat();
+
+for (const { action, target, order, place } of [
+  { action: "up", target: "b2", order: ["b2", "b1", "b3"], place: { parentId: "page-1", atStart: true } },
+  { action: "up", target: "b3", order: ["b1", "b3", "b2"], place: { parentId: "page-1", afterId: "b1" } },
+  { action: "down", target: "b1", order: ["b2", "b1", "b3"], place: { parentId: "page-1", afterId: "b2" } },
+  { action: "indent", target: "b2", order: ["b1", "  b2", "b3"], place: { parentId: "b1" } },
+]) {
+  test(`act ${action} on ${target} moves it and remakes it in Notion`, async () => {
+    const h = makeHarness([paragraph("b1", "one"), paragraph("b2", "two"), paragraph("b3", "three")], async () => ({
+      block: { id: `${target}-new` },
+    }));
+    const block = h.getPage().blocks.find((item) => item.id === target);
+
+    assert.equal(h.editor().act(block, action, rich("edited")), true);
+    assert.deepEqual(pageOrder(h.getPage().blocks), order);
+    assert.equal(h.getEpoch(), 1);
+    await h.session.queue;
+
+    assert.equal(h.calls.length, 1);
+    const { op, parentId, afterId, atStart, removeId, richText } = h.calls[0];
+    assert.deepEqual({ op, parentId, afterId, atStart, removeId }, { op: "insert", afterId: undefined, atStart: undefined, ...place, removeId: target });
+    assert.equal(richText[0].text.content, "edited");
+  });
+}
+
+test("act outdent moves a nested block after its parent", async () => {
+  const child = { ...paragraph("c1", "child"), parent: { type: "block_id", block_id: "b1" } };
+  const h = makeHarness([{ ...paragraph("b1", "one"), has_children: true, children: [child] }, paragraph("b2", "two")], async () => ({
+    block: { id: "c1-new" },
+  }));
+
+  assert.equal(h.editor().act(child, "outdent", rich("child")), true);
+  assert.deepEqual(pageOrder(h.getPage().blocks), ["b1", "c1", "b2"]);
+  assert.deepEqual(h.getPage().blocks[1].parent, { type: "page_id", page_id: "page-1" });
+  await h.session.queue;
+  assert.deepEqual(
+    [h.calls[0].parentId, h.calls[0].afterId, h.calls[0].removeId],
+    ["page-1", "b1", "c1"],
+  );
+});
+
+test("act refuses moves past the edges and of blocks Notion cannot remake", async () => {
+  const hosted = {
+    id: "co",
+    type: "callout",
+    callout: { rich_text: rich("note"), icon: { type: "file", file: { url: "https://signed.example/x.png" } }, color: "default" },
+    parent: { type: "page_id", page_id: "page-1" },
+    has_children: false,
+  };
+  const parent = { ...paragraph("p1", "parent"), has_children: true, children: [] };
+  const h = makeHarness([paragraph("b1", "one"), hosted, parent, paragraph("b2", "two")], async () => ({ block: null }));
+  const [first, callout, withChildren, last] = h.getPage().blocks;
+
+  assert.equal(h.editor().act(first, "up", rich("one")), false);
+  assert.equal(h.editor().act(last, "down", rich("two")), false);
+  assert.equal(h.editor().act(first, "indent", rich("one")), false);
+  assert.equal(h.editor().act(first, "outdent", rich("one")), false);
+  assert.deepEqual(h.errors, []);
+
+  assert.equal(h.editor().act(callout, "down", rich("note")), false);
+  assert.equal(h.editor().act(withChildren, "up", rich("parent")), false);
+  assert.deepEqual(h.errors, ["cannotMoveIcon", "cannotMove"]);
+  assert.deepEqual(pageOrder(h.getPage().blocks), ["b1", "co", "p1", "b2"]);
+  assert.equal(h.getEpoch(), 0);
+  await h.session.queue;
+  assert.equal(h.calls.length, 0);
+});
+
+test("act duplicate adds a local copy after the block and opens it", async () => {
+  const h = makeHarness([paragraph("b1", "one"), paragraph("b2", "two")], async () => ({ block: { id: "copy-new" } }));
+
+  h.editor().act(h.getPage().blocks[0], "duplicate", rich("one edited"));
+  const copy = h.getPage().blocks[1];
+  assert.ok(copy.id.startsWith("local-"));
+  assert.equal(copy.paragraph.rich_text[0].text.content, "one edited");
+  assert.equal(h.getEditing(), copy.id);
+  await h.session.queue;
+
+  const { op, parentId, afterId, removeId } = h.calls[0];
+  assert.deepEqual({ op, parentId, afterId, removeId }, { op: "insert", parentId: "page-1", afterId: "b1", removeId: undefined });
+  assert.equal(h.session.alias.get(copy.id), "copy-new");
+});
+
+test("act previous and next open the neighbouring editable block, including nested ones", () => {
+  const child = { ...paragraph("c1", "child"), parent: { type: "block_id", block_id: "b1" } };
+  const h = makeHarness([{ ...paragraph("b1", "one"), has_children: true, children: [child] }, paragraph("b2", "two")], async () => ({
+    block: null,
+  }));
+  const [b1, b2] = h.getPage().blocks;
+
+  h.editor().act(b1, "next", rich("one"));
+  assert.equal(h.getEditing(), "c1");
+  h.editor().act(b2, "previous", rich("two"));
+  assert.equal(h.getEditing(), "c1");
+  h.editor().act(b1, "previous", rich("one"));
+  assert.equal(h.getEditing(), "c1");
+  assert.equal(h.calls.length, 0);
 });
