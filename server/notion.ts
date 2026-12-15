@@ -11,8 +11,8 @@ type Json = any;
 
 const API = "https://api.notion.com/v1";
 const VERSION = "2026-03-11";
-const CACHE_DIR = join(homedir(), ".cache", "paseo-notion");
-const cacheFile = (tokenHash: string) => join(CACHE_DIR, `index-${tokenHash}.json`);
+const cacheDir = () => join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "paseo-notion");
+const cacheFile = (tokenHash: string) => join(cacheDir(), `index-${tokenHash}.json`);
 const INDEX_STALE_MS = 10 * 60_000;
 const NAME_CACHE_MS = 30 * 60_000;
 // File and image URLs in block payloads are signed for one hour.
@@ -160,8 +160,9 @@ export async function describeWorkspace(token: string) {
 }
 
 async function writeCache(tokenHash: string, index: IndexFile) {
-  await mkdir(CACHE_DIR, { recursive: true, mode: 0o700 });
-  await chmod(CACHE_DIR, 0o700);
+  const dir = cacheDir();
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700);
   await writeFile(cacheFile(tokenHash), JSON.stringify(index), { mode: 0o600 });
 }
 
@@ -271,10 +272,11 @@ export async function forgetOtherWorkspaces(tokens: string[]) {
     }
   }
   forgetBuckets(keep);
-  const files = await readdir(CACHE_DIR).catch(() => [] as string[]);
+  const dir = cacheDir();
+  const files = await readdir(dir).catch(() => [] as string[]);
   const stale = files.filter((file) => /^index(-[0-9a-f]{16})?\.json$/.test(file) && !keep.has(file.slice(6, 22)));
-  await Promise.all(stale.map((file) => rm(join(CACHE_DIR, file), { force: true })));
-  if (keep.size === 0) await rmdir(CACHE_DIR).catch(() => {});
+  await Promise.all(stale.map((file) => rm(join(dir, file), { force: true })));
+  if (keep.size === 0) await rmdir(dir).catch(() => {});
 }
 
 /**
@@ -296,11 +298,17 @@ export async function getIndex(
       throw failed;
     }
     const build = startBuild(token, refresh);
-    const built = await Promise.race([build, sleep(BUILD_WAIT_MS).then(() => null)]).catch((error: Error) => {
-      // This request reports the failure, so the next one starts a new build instead of reporting it again.
-      buildErrors.delete(tokenHash);
-      throw error;
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    const wait = new Promise<null>((resolve) => {
+      waitTimer = setTimeout(() => resolve(null), BUILD_WAIT_MS);
     });
+    const built = await Promise.race([build, wait])
+      .catch((error: Error) => {
+        // This request reports the failure, so the next one starts a new build instead of reporting it again.
+        buildErrors.delete(tokenHash);
+        throw error;
+      })
+      .finally(() => clearTimeout(waitTimer));
     return built ? { status: "ready", nodes: built.nodes, builtAt: built.builtAt, refreshing: false } : { status: "building" };
   }
   if (refresh || Date.now() - Date.parse(index.builtAt) > INDEX_STALE_MS) startBuild(token, refresh).catch(() => {});
