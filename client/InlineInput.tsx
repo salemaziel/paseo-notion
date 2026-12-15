@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { useRef, useState } from "react";
+import { type ComponentRef, useRef, useState } from "react";
 import { Pressable, type StyleProp, StyleSheet, Text, TextInput, type TextStyle, View } from "react-native";
 import { blockPrefix, type EditableType, editRichText, fromMarkdown, plainText, type RichItem, slashCommand, toMarkdown } from "../shared/edit";
 import { type KeyEvent, resolveKey } from "./blockKeys";
@@ -54,7 +54,7 @@ export function InlineInput({
   // The caret starts at the end, then follows the user.
   const [caret, setCaret] = useState<{ start: number; end: number } | undefined>({ start: text.length, end: text.length });
   const saved = useRef(text);
-  const input = useRef<TextInput>(null);
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
   // Set once a shortcut changed this block: a new input opens on it with the text, so this one saves nothing more.
   const gone = useRef(false);
   const current = (value = text) => (literal ? editRichText(initial, value) : fromMarkdown(value, initial));
@@ -98,7 +98,7 @@ export function InlineInput({
           ref={input}
           autoFocus
           multiline
-          blurOnSubmit={!breakOnEnter}
+          submitBehavior={breakOnEnter ? "newline" : "blurAndSubmit"}
           value={text}
           selection={caret}
           onChangeText={(next) => {
