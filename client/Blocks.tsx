@@ -33,21 +33,6 @@ export type Block = {
   children?: Block[];
 } & Record<string, any>;
 
-interface RichTextItem {
-  type: "text" | "mention" | "equation";
-  plain_text: string;
-  href: string | null;
-  annotations: {
-    bold: boolean;
-    italic: boolean;
-    strikethrough: boolean;
-    underline: boolean;
-    code: boolean;
-    color: string;
-  };
-  mention?: { type: string; page?: { id: string }; database?: { id: string } };
-}
-
 export interface RenderContext {
   theme: PluginTheme;
   compact: boolean;
@@ -149,8 +134,6 @@ function BlockList({ blocks, depth = 0 }: { blocks: readonly Block[]; depth?: nu
   );
 }
 
-const plain = (text: RichTextItem[] | undefined) => (text ?? []).map((part) => part.plain_text).join("");
-
 function fileUrl(value: any): string | undefined {
   return value?.type === "external" ? value.external?.url : value?.file?.url;
 }
@@ -205,7 +188,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
           <Pressable
             accessibilityRole="checkbox"
             aria-checked={done}
-            accessibilityLabel={plain(value.rich_text) || t("todo")}
+            accessibilityLabel={plainText(value.rich_text) || t("todo")}
             hitSlop={4}
             onPress={() => ctx.editor?.check(block)}
           >
@@ -328,7 +311,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
         file: "Paperclip",
         pdf: "FileText",
       };
-      const name = value.name || plain(value.caption) || decodeURIComponent(url?.split("?")[0].split("/").pop() ?? block.type);
+      const name = value.name || plainText(value.caption) || decodeURIComponent(url?.split("?")[0].split("/").pop() ?? block.type);
       return url ? (
         <View style={run}>
           <LinkRow icon={icons[block.type]} label={name} onPress={() => openLink(url)} />
@@ -402,7 +385,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
   }
 }
 
-function RichText({ text, style, onPress }: { text: RichTextItem[] | undefined; style?: StyleProp<TextStyle>; onPress?(): void }) {
+function RichText({ text, style, onPress }: { text: RichItem[] | undefined; style?: StyleProp<TextStyle>; onPress?(): void }) {
   const ctx = useRender();
   const items = text ?? [];
   // A space keeps empty paragraphs one line tall, as in Notion.
@@ -430,7 +413,7 @@ function RichText({ text, style, onPress }: { text: RichTextItem[] | undefined; 
 /** A block's text; pressing it opens the text in an input, and links inside still open. */
 function BlockText({ block, style }: { block: Block; style: StyleProp<TextStyle> }) {
   const { editor } = useRender();
-  const items: RichTextItem[] | undefined = block[block.type]?.rich_text;
+  const items: RichItem[] | undefined = block[block.type]?.rich_text;
   if (!editor || editor.editing !== block.id) {
     return <RichText text={items} style={style} onPress={editor ? () => hasTextSelection() || editor.start(block.id) : undefined} />;
   }
@@ -715,7 +698,7 @@ function SlashMenu({
   );
 }
 
-function linkAction(item: RichTextItem, ctx: RenderContext): (() => void) | undefined {
+function linkAction(item: RichItem, ctx: RenderContext): (() => void) | undefined {
   const mentioned = item.mention?.page?.id ?? item.mention?.database?.id;
   if (item.type === "mention" && mentioned) return () => ctx.open(mentioned);
   const href = item.href;
@@ -724,18 +707,18 @@ function linkAction(item: RichTextItem, ctx: RenderContext): (() => void) | unde
   return id ? () => ctx.open(id) : () => openLink(href);
 }
 
-function spanStyle(item: RichTextItem, theme: PluginTheme, link: boolean): TextStyle {
+function spanStyle(item: RichItem, theme: PluginTheme, link: boolean): TextStyle {
   const a = item.annotations;
-  const lines = [a.underline || link ? "underline" : null, a.strikethrough ? "line-through" : null].filter(Boolean).join(" ");
+  const lines = [a?.underline || link ? "underline" : null, a?.strikethrough ? "line-through" : null].filter(Boolean).join(" ");
   return {
     // Spans set the family again; the host's nested Text does not inherit it.
     fontFamily: SANS,
-    fontWeight: a.bold ? "600" : item.type === "mention" ? "500" : undefined,
-    fontStyle: a.italic ? "italic" : undefined,
+    fontWeight: a?.bold ? "600" : item.type === "mention" ? "500" : undefined,
+    fontStyle: a?.italic ? "italic" : undefined,
     textDecorationLine: (lines || undefined) as TextStyle["textDecorationLine"],
     textDecorationColor: link ? theme.colors.foregroundMuted : undefined,
-    ...notionColor(a.color),
-    ...(a.code
+    ...(a?.color ? notionColor(a.color) : {}),
+    ...(a?.code
       ? {
           fontFamily: MONO,
           fontSize: 13.6,
@@ -793,7 +776,7 @@ function CodeBlock({ block }: { block: Block }) {
     rich_text: items = [],
   } = block.code as {
     language: string;
-    caption?: RichTextItem[];
+    caption?: RichItem[];
     rich_text?: RichItem[];
   };
   const code = plainText(items);
@@ -874,7 +857,7 @@ function externalHost(url: string): string {
   }
 }
 
-function ImageBlock({ url, caption, external }: { url: string; caption?: RichTextItem[]; external: boolean }) {
+function ImageBlock({ url, caption, external }: { url: string; caption?: RichItem[]; external: boolean }) {
   const { styles, theme, loadExternalImages } = useRender();
   const { t } = useTranslation(messages);
   const [revealed, setRevealed] = useState(false);
@@ -998,7 +981,7 @@ function LinkRow({
   );
 }
 
-function LinkCard({ url, caption }: { url: string; caption?: RichTextItem[] }) {
+function LinkCard({ url, caption }: { url: string; caption?: RichItem[] }) {
   const ctx = useRender();
   const c = ctx.theme.colors;
   const id = notionIdFromUrl(url);
@@ -1039,7 +1022,7 @@ function TableBlock({ block }: { block: Block }) {
       <View style={{ borderWidth: 1, borderColor: c.border }}>
         {rows.map((row, r) => (
           <View key={row.id} style={{ flexDirection: "row" }}>
-            {(row.table_row?.cells ?? []).map((cell: RichTextItem[], i: number, cells: unknown[]) => {
+            {(row.table_row?.cells ?? []).map((cell: RichItem[], i: number, cells: unknown[]) => {
               const header = (columnHeader && r === 0) || (rowHeader && i === 0);
               return (
                 <View

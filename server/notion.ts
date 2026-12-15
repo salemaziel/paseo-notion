@@ -3,6 +3,7 @@ import { chmod, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/p
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BlockChange, DatabaseCell, NotionDatabase, NotionNode, NotionPage, PropertyValue } from "../shared/notion";
+import { plainText } from "../shared/edit";
 import { linkParents } from "../shared/tree";
 import { forgetBuckets, pause, take } from "./limit";
 
@@ -18,6 +19,9 @@ const NAME_CACHE_MS = 30 * 60_000;
 // File and image URLs in block payloads are signed for one hour.
 const PAGE_CACHE_MS = 45 * 60_000;
 const PAGE_CACHE_LIMIT = 50;
+/** Caps recursive block fetches so deeply nested or huge pages cannot hang or exceed RPC limits. */
+const MAX_BLOCK_DEPTH = 6;
+const MAX_PAGE_BLOCKS = 1_000;
 const TIMEOUT_MS = 30_000;
 const RATE_LIMIT_RETRIES = 5;
 const ERROR_RETRIES = 3;
@@ -95,15 +99,13 @@ async function notion(
 /** Half a second, then one, then two, each with up to a quarter second of jitter. */
 const backoff = (failures: number) => 500 * 2 ** (failures - 1) + Math.random() * 250;
 
-const plain = (text: Json[] | undefined) => (text ?? []).map((part) => part.plain_text).join("");
-
 function titleRichOf(item: Json): Json[] {
   if (item.object !== "page") return item.title ?? [];
   const title = Object.values(item.properties ?? {}).find((property: Json) => property.type === "title") as Json;
   return title?.title ?? [];
 }
 
-const titleOf = (item: Json) => plain(titleRichOf(item));
+const titleOf = (item: Json) => plainText(titleRichOf(item));
 
 const emojiOf = (item: Json): string | null => (item.icon?.type === "emoji" ? item.icon.emoji : null);
 
@@ -320,22 +322,32 @@ export async function getIndex(
 
 const pages = new Map<string, { lastEdited: string; at: number; value: NotionPage }>();
 
-async function children(token: string, id: string): Promise<Json[]> {
+async function children(
+  token: string,
+  id: string,
+  depth = 0,
+  budget = { remaining: MAX_PAGE_BLOCKS },
+): Promise<Json[]> {
+  if (depth > MAX_BLOCK_DEPTH || budget.remaining <= 0) return [];
   const blocks: Json[] = [];
   let cursor: string | undefined;
   do {
     const query = cursor ? `?page_size=100&start_cursor=${cursor}` : "?page_size=100";
     const page = await notion(token, `/blocks/${id}/children${query}`);
-    blocks.push(...page.results);
-    cursor = page.has_more ? page.next_cursor : undefined;
+    const slice = page.results.slice(0, budget.remaining);
+    blocks.push(...slice);
+    budget.remaining -= slice.length;
+    cursor = page.has_more && budget.remaining > 0 ? page.next_cursor : undefined;
   } while (cursor);
-  await Promise.all(
-    blocks
-      .filter((block) => block.has_children && block.type !== "child_page" && block.type !== "child_database")
-      .map(async (block) => {
-        block.children = await children(token, block.id);
-      }),
-  );
+  if (depth < MAX_BLOCK_DEPTH && budget.remaining > 0) {
+    await Promise.all(
+      blocks
+        .filter((block) => block.has_children && block.type !== "child_page" && block.type !== "child_database")
+        .map(async (block) => {
+          block.children = await children(token, block.id, depth + 1, budget);
+        }),
+    );
+  }
   return blocks;
 }
 
@@ -345,7 +357,7 @@ function propertyText(property: Json): string {
   const value = property[property.type];
   switch (property.type) {
     case "rich_text":
-      return plain(value);
+      return plainText(value);
     case "number":
       return value == null ? "" : String(value);
     case "select":
@@ -420,7 +432,7 @@ function cellOf(property: Json): DatabaseCell {
     case undefined:
       return { text: "" };
     case "title":
-      return { text: plain(value) };
+      return { text: plainText(value) };
     case "select":
     case "status":
       return { text: value?.name ?? "", chips: value ? [{ name: value.name, color: value.color }] : [] };

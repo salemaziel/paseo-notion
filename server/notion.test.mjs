@@ -15,7 +15,7 @@ registerHooks({
   },
 });
 
-const { describeWorkspace, editPage, forgetOtherWorkspaces, getIndex, hashToken, verifyToken } = await import("./notion.ts");
+const { describeWorkspace, editPage, forgetOtherWorkspaces, getIndex, getPage, hashToken, verifyToken } = await import("./notion.ts");
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -218,5 +218,38 @@ test("verifyToken and describeWorkspace cache workspace names", async () => {
     const described = await describeWorkspace(token);
     assert.equal(described.name, "Acme Workspace");
     assert.equal(calls, 1, "describeWorkspace should reuse the cached name within TTL");
+  });
+});
+
+test("getPage stops recursing past the block depth cap", async () => {
+  await withEnv(async () => {
+    const token = "ntn_test_depth_1";
+    const pageId = "99999999-9999-9999-9999-999999999999";
+    let childCalls = 0;
+    globalThis.fetch = async (url) => {
+      const path = String(url).replace("https://api.notion.com/v1", "");
+      if (path === `/pages/${pageId}`) {
+        return jsonResponse({
+          id: pageId,
+          object: "page",
+          last_edited_time: "2026-12-10T00:00:00.000Z",
+          url: "https://notion.so/deep",
+          properties: { title: { type: "title", title: [{ plain_text: "Deep" }] } },
+        });
+      }
+      if (path.endsWith("/children?page_size=100")) {
+        const next = `depth-${++childCalls}`;
+        return jsonResponse({
+          results: [{ id: next, type: "toggle", has_children: true, toggle: { rich_text: [] } }],
+          has_more: false,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${path}`);
+    };
+
+    const page = await getPage(token, pageId);
+    assert.equal(page.title, "Deep");
+    // Depth 0..6 = 7 levels fetched; stops instead of recursing forever.
+    assert.equal(childCalls, 7);
   });
 });
