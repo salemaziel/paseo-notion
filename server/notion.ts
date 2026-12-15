@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BlockChange, DatabaseCell, NotionDatabase, NotionNode, NotionPage, PropertyValue } from "../shared/notion";
+import { plainText } from "../shared/edit";
 import { linkParents } from "../shared/tree";
 import { forgetBuckets, pause, take } from "./limit";
 
@@ -11,12 +12,16 @@ type Json = any;
 
 const API = "https://api.notion.com/v1";
 const VERSION = "2026-03-11";
-const CACHE_DIR = join(homedir(), ".cache", "paseo-notion");
-const cacheFile = (tokenHash: string) => join(CACHE_DIR, `index-${tokenHash}.json`);
+const cacheDir = () => join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "paseo-notion");
+const cacheFile = (tokenHash: string) => join(cacheDir(), `index-${tokenHash}.json`);
 const INDEX_STALE_MS = 10 * 60_000;
+const NAME_CACHE_MS = 30 * 60_000;
 // File and image URLs in block payloads are signed for one hour.
 const PAGE_CACHE_MS = 45 * 60_000;
 const PAGE_CACHE_LIMIT = 50;
+/** Caps recursive block fetches so deeply nested or huge pages cannot hang or exceed RPC limits. */
+const MAX_BLOCK_DEPTH = 6;
+const MAX_PAGE_BLOCKS = 1_000;
 const TIMEOUT_MS = 30_000;
 const RATE_LIMIT_RETRIES = 5;
 const ERROR_RETRIES = 3;
@@ -94,15 +99,13 @@ async function notion(
 /** Half a second, then one, then two, each with up to a quarter second of jitter. */
 const backoff = (failures: number) => 500 * 2 ** (failures - 1) + Math.random() * 250;
 
-const plain = (text: Json[] | undefined) => (text ?? []).map((part) => part.plain_text).join("");
-
 function titleRichOf(item: Json): Json[] {
   if (item.object !== "page") return item.title ?? [];
   const title = Object.values(item.properties ?? {}).find((property: Json) => property.type === "title") as Json;
   return title?.title ?? [];
 }
 
-const titleOf = (item: Json) => plain(titleRichOf(item));
+const titleOf = (item: Json) => plainText(titleRichOf(item));
 
 const emojiOf = (item: Json): string | null => (item.icon?.type === "emoji" ? item.icon.emoji : null);
 
@@ -120,11 +123,13 @@ interface IndexFile {
 // Keyed by token hash, one entry per workspace.
 const indexes = new Map<string, IndexFile>();
 const builds = new Map<string, Promise<IndexFile>>();
+/** Builds whose token was removed while they were in flight; they must not write back to memory or disk. */
+const cancelledBuilds = new WeakSet<Promise<IndexFile>>();
 /** Why the last build failed, for a token with no tree yet; the next request reports it once. */
 const buildErrors = new Map<string, Error>();
 /** How long a request waits for a build before answering that it is still building. Paseo gives up on a plugin request after 30 seconds. */
 const BUILD_WAIT_MS = 20_000;
-const names = new Map<string, string | null>();
+const names = new Map<string, { name: string | null; at: number }>();
 
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 16);
 
@@ -133,23 +138,34 @@ export async function verifyToken(token: string) {
   const me = await notion(token, "/users/me");
   const id = hashToken(token);
   const name = me.bot?.workspace_name || me.name || null;
-  names.set(id, name);
+  names.set(id, { name, at: Date.now() });
   return { id, name };
 }
 
 /** The workspace a token belongs to, named as Notion's workspace switcher names it. */
 export async function describeWorkspace(token: string) {
   const id = hashToken(token);
-  if (!names.has(id)) {
+  const cached = names.get(id);
+  if (!cached || Date.now() - cached.at >= NAME_CACHE_MS) {
     try {
       const me = await notion(token, "/users/me");
-      names.set(id, me.bot?.workspace_name || me.name || null);
+      const name = me.bot?.workspace_name || me.name || null;
+      names.set(id, { name, at: Date.now() });
+      return { id, name };
     } catch (error) {
-      // Not cached, so a fixed network or a replaced token shows its name next time.
+      // Keep a stale cached name on transient failures; uncached errors stay uncached so the next call retries.
+      if (cached) return { id, name: cached.name };
       return { id, name: null, error: (error as Error).message };
     }
   }
-  return { id, name: names.get(id) ?? null };
+  return { id, name: cached.name };
+}
+
+async function writeCache(tokenHash: string, index: IndexFile) {
+  const dir = cacheDir();
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700);
+  await writeFile(cacheFile(tokenHash), JSON.stringify(index), { mode: 0o600 });
 }
 
 async function loadCache(tokenHash: string): Promise<IndexFile | null> {
@@ -223,17 +239,21 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
   const tokenHash = hashToken(token);
   let build = builds.get(tokenHash);
   if (!build) {
-    build = buildIndex(token, fresh ? {} : (indexes.get(tokenHash)?.blockParents ?? {}))
+    const current = buildIndex(token, fresh ? {} : (indexes.get(tokenHash)?.blockParents ?? {}))
       .then(async (next) => {
+        if (cancelledBuilds.has(current)) return next;
         indexes.set(tokenHash, next);
-        await mkdir(CACHE_DIR, { recursive: true });
-        await writeFile(cacheFile(tokenHash), JSON.stringify(next), { mode: 0o600 });
+        await writeCache(tokenHash, next);
         return next;
       })
-      .finally(() => builds.delete(tokenHash));
-    builds.set(tokenHash, build);
+      .finally(() => {
+        if (builds.get(tokenHash) === current) builds.delete(tokenHash);
+      });
+    build = current;
+    builds.set(tokenHash, current);
     buildErrors.delete(tokenHash);
-    build.catch((error: Error) => {
+    current.catch((error: Error) => {
+      if (cancelledBuilds.has(current)) return;
       if (!indexes.has(tokenHash)) buildErrors.set(tokenHash, error);
       console.error("Building the Notion tree failed", error);
     });
@@ -245,11 +265,20 @@ function startBuild(token: string, fresh: boolean): Promise<IndexFile> {
 export async function forgetOtherWorkspaces(tokens: string[]) {
   const keep = new Set(tokens.map(hashToken));
   for (const tokenHash of indexes.keys()) if (!keep.has(tokenHash)) indexes.delete(tokenHash);
+  for (const tokenHash of names.keys()) if (!keep.has(tokenHash)) names.delete(tokenHash);
+  for (const [tokenHash, build] of builds) {
+    if (!keep.has(tokenHash)) {
+      cancelledBuilds.add(build);
+      builds.delete(tokenHash);
+      buildErrors.delete(tokenHash);
+    }
+  }
   forgetBuckets(keep);
-  // shortcut: a build still running for a removed token writes its file afterwards; the next settings change or plugin start deletes it.
-  const files = await readdir(CACHE_DIR).catch(() => [] as string[]);
+  const dir = cacheDir();
+  const files = await readdir(dir).catch(() => [] as string[]);
   const stale = files.filter((file) => /^index(-[0-9a-f]{16})?\.json$/.test(file) && !keep.has(file.slice(6, 22)));
-  await Promise.all(stale.map((file) => rm(join(CACHE_DIR, file), { force: true })));
+  await Promise.all(stale.map((file) => rm(join(dir, file), { force: true })));
+  if (keep.size === 0) await rmdir(dir).catch(() => {});
 }
 
 /**
@@ -271,11 +300,17 @@ export async function getIndex(
       throw failed;
     }
     const build = startBuild(token, refresh);
-    const built = await Promise.race([build, sleep(BUILD_WAIT_MS).then(() => null)]).catch((error: Error) => {
-      // This request reports the failure, so the next one starts a new build instead of reporting it again.
-      buildErrors.delete(tokenHash);
-      throw error;
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    const wait = new Promise<null>((resolve) => {
+      waitTimer = setTimeout(() => resolve(null), BUILD_WAIT_MS);
     });
+    const built = await Promise.race([build, wait])
+      .catch((error: Error) => {
+        // This request reports the failure, so the next one starts a new build instead of reporting it again.
+        buildErrors.delete(tokenHash);
+        throw error;
+      })
+      .finally(() => clearTimeout(waitTimer));
     return built ? { status: "ready", nodes: built.nodes, builtAt: built.builtAt, refreshing: false } : { status: "building" };
   }
   if (refresh || Date.now() - Date.parse(index.builtAt) > INDEX_STALE_MS) startBuild(token, refresh).catch(() => {});
@@ -287,22 +322,32 @@ export async function getIndex(
 
 const pages = new Map<string, { lastEdited: string; at: number; value: NotionPage }>();
 
-async function children(token: string, id: string): Promise<Json[]> {
+async function children(
+  token: string,
+  id: string,
+  depth = 0,
+  budget = { remaining: MAX_PAGE_BLOCKS },
+): Promise<Json[]> {
+  if (depth > MAX_BLOCK_DEPTH || budget.remaining <= 0) return [];
   const blocks: Json[] = [];
   let cursor: string | undefined;
   do {
     const query = cursor ? `?page_size=100&start_cursor=${cursor}` : "?page_size=100";
     const page = await notion(token, `/blocks/${id}/children${query}`);
-    blocks.push(...page.results);
-    cursor = page.has_more ? page.next_cursor : undefined;
+    const slice = page.results.slice(0, budget.remaining);
+    blocks.push(...slice);
+    budget.remaining -= slice.length;
+    cursor = page.has_more && budget.remaining > 0 ? page.next_cursor : undefined;
   } while (cursor);
-  await Promise.all(
-    blocks
-      .filter((block) => block.has_children && block.type !== "child_page" && block.type !== "child_database")
-      .map(async (block) => {
-        block.children = await children(token, block.id);
-      }),
-  );
+  if (depth < MAX_BLOCK_DEPTH && budget.remaining > 0) {
+    await Promise.all(
+      blocks
+        .filter((block) => block.has_children && block.type !== "child_page" && block.type !== "child_database")
+        .map(async (block) => {
+          block.children = await children(token, block.id, depth + 1, budget);
+        }),
+    );
+  }
   return blocks;
 }
 
@@ -312,7 +357,7 @@ function propertyText(property: Json): string {
   const value = property[property.type];
   switch (property.type) {
     case "rich_text":
-      return plain(value);
+      return plainText(value);
     case "number":
       return value == null ? "" : String(value);
     case "select":
@@ -387,7 +432,7 @@ function cellOf(property: Json): DatabaseCell {
     case undefined:
       return { text: "" };
     case "title":
-      return { text: plain(value) };
+      return { text: plainText(value) };
     case "select":
     case "status":
       return { text: value?.name ?? "", chips: value ? [{ name: value.name, color: value.color }] : [] };
@@ -475,8 +520,13 @@ export async function editPage(
     case "title": {
       // The title property's ID is always "title", whatever a database names it.
       await notion(token, `/pages/${pageId}`, { properties: { title: { title: change.richText } } }, "PATCH");
-      const node = indexes.get(hashToken(token))?.nodes.find((item) => item.id === pageId);
-      if (node) node.title = change.title;
+      const tokenHash = hashToken(token);
+      const index = indexes.get(tokenHash);
+      const node = index?.nodes.find((item) => item.id === pageId);
+      if (index && node) {
+        node.title = change.title;
+        await writeCache(tokenHash, index).catch((error) => console.error("Saving renamed title to cache failed", error));
+      }
       return { block: null };
     }
   }

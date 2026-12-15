@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useTranslation } from "@getpaseo/plugin/client";
+import { useSettings, useTranslation } from "@getpaseo/plugin/client";
 import { openLink } from "./link";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -17,11 +17,12 @@ import {
   TURN_INTO,
 } from "../shared/edit";
 import type { NotionNode } from "../shared/notion";
+import { readingSettings } from "../shared/settings";
 import { listMarker, notionIdFromUrl } from "../shared/tree";
 import type { BlockAction, BlockEditor } from "./editor";
 import { MONO, notionColor, SANS } from "./look";
 import { messages } from "./messages";
-import { HoverPressable, NodeIcon } from "./parts";
+import { Checkbox, HoverPressable, NodeIcon } from "./parts";
 import { hasTextSelection } from "./web";
 
 // Notion block JSON, read field by field below.
@@ -31,21 +32,6 @@ export type Block = {
   has_children?: boolean;
   children?: Block[];
 } & Record<string, any>;
-
-interface RichTextItem {
-  type: "text" | "mention" | "equation";
-  plain_text: string;
-  href: string | null;
-  annotations: {
-    bold: boolean;
-    italic: boolean;
-    strikethrough: boolean;
-    underline: boolean;
-    code: boolean;
-    color: string;
-  };
-  mention?: { type: string; page?: { id: string }; database?: { id: string } };
-}
 
 export interface RenderContext {
   theme: PluginTheme;
@@ -57,10 +43,7 @@ export interface RenderContext {
   editor?: BlockEditor;
 }
 
-// Notion's checkbox blue, which reads on light and dark surfaces.
-const NOTION_BLUE = "#2383e2";
-
-const Render = createContext<(RenderContext & { styles: ReturnType<typeof makeStyles> }) | null>(null);
+const Render = createContext<(RenderContext & { styles: ReturnType<typeof makeStyles>; loadExternalImages: boolean }) | null>(null);
 
 function useRender() {
   const value = useContext(Render);
@@ -124,8 +107,10 @@ function makeStyles(theme: PluginTheme) {
 
 export function NotionBlocks({ blocks, ...context }: RenderContext & { blocks: readonly Block[] }) {
   const styles = useMemo(() => makeStyles(context.theme), [context.theme]);
+  const reading = useSettings(readingSettings);
+  const loadExternalImages = reading.status === "ready" ? reading.values.loadExternalImages : false;
   return (
-    <Render.Provider value={{ ...context, styles }}>
+    <Render.Provider value={{ ...context, styles, loadExternalImages }}>
       <BlockList blocks={blocks} />
     </Render.Provider>
   );
@@ -148,8 +133,6 @@ function BlockList({ blocks, depth = 0 }: { blocks: readonly Block[]; depth?: nu
     </>
   );
 }
-
-const plain = (text: RichTextItem[] | undefined) => (text ?? []).map((part) => part.plain_text).join("");
 
 function fileUrl(value: any): string | undefined {
   return value?.type === "external" ? value.external?.url : value?.file?.url;
@@ -199,29 +182,13 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
     case "numbered_list_item":
     case "to_do": {
       const done = block.type === "to_do" && !!value.checked;
-      const box =
-        block.type === "to_do" ? (
-          <View
-            style={{
-              width: 16,
-              height: 16,
-              borderRadius: 3,
-              borderWidth: 1.5,
-              borderColor: done ? NOTION_BLUE : c.foreground,
-              backgroundColor: done ? NOTION_BLUE : undefined,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            {done ? <Icon name="Check" size={12} color="#ffffff" /> : null}
-          </View>
-        ) : null;
+      const box = block.type === "to_do" ? <Checkbox checked={done} colors={c} accessible={!ctx.editor} /> : null;
       const marker =
         box && ctx.editor ? (
           <Pressable
             accessibilityRole="checkbox"
             aria-checked={done}
-            accessibilityLabel={plain(value.rich_text) || t("todo")}
+            accessibilityLabel={plainText(value.rich_text) || t("todo")}
             hitSlop={4}
             onPress={() => ctx.editor?.check(block)}
           >
@@ -331,7 +298,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
       );
     case "image": {
       const url = fileUrl(value);
-      return url ? <ImageBlock url={url} caption={value.caption} /> : null;
+      return url ? <ImageBlock url={url} caption={value.caption} external={value.type === "external"} /> : null;
     }
     case "video":
     case "audio":
@@ -344,7 +311,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
         file: "Paperclip",
         pdf: "FileText",
       };
-      const name = value.name || plain(value.caption) || decodeURIComponent(url?.split("?")[0].split("/").pop() ?? block.type);
+      const name = value.name || plainText(value.caption) || decodeURIComponent(url?.split("?")[0].split("/").pop() ?? block.type);
       return url ? (
         <View style={run}>
           <LinkRow icon={icons[block.type]} label={name} onPress={() => openLink(url)} />
@@ -418,7 +385,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
   }
 }
 
-function RichText({ text, style, onPress }: { text: RichTextItem[] | undefined; style?: StyleProp<TextStyle>; onPress?(): void }) {
+function RichText({ text, style, onPress }: { text: RichItem[] | undefined; style?: StyleProp<TextStyle>; onPress?(): void }) {
   const ctx = useRender();
   const items = text ?? [];
   // A space keeps empty paragraphs one line tall, as in Notion.
@@ -446,7 +413,7 @@ function RichText({ text, style, onPress }: { text: RichTextItem[] | undefined; 
 /** A block's text; pressing it opens the text in an input, and links inside still open. */
 function BlockText({ block, style }: { block: Block; style: StyleProp<TextStyle> }) {
   const { editor } = useRender();
-  const items: RichTextItem[] | undefined = block[block.type]?.rich_text;
+  const items: RichItem[] | undefined = block[block.type]?.rich_text;
   if (!editor || editor.editing !== block.id) {
     return <RichText text={items} style={style} onPress={editor ? () => hasTextSelection() || editor.start(block.id) : undefined} />;
   }
@@ -731,7 +698,7 @@ function SlashMenu({
   );
 }
 
-function linkAction(item: RichTextItem, ctx: RenderContext): (() => void) | undefined {
+function linkAction(item: RichItem, ctx: RenderContext): (() => void) | undefined {
   const mentioned = item.mention?.page?.id ?? item.mention?.database?.id;
   if (item.type === "mention" && mentioned) return () => ctx.open(mentioned);
   const href = item.href;
@@ -740,18 +707,18 @@ function linkAction(item: RichTextItem, ctx: RenderContext): (() => void) | unde
   return id ? () => ctx.open(id) : () => openLink(href);
 }
 
-function spanStyle(item: RichTextItem, theme: PluginTheme, link: boolean): TextStyle {
+function spanStyle(item: RichItem, theme: PluginTheme, link: boolean): TextStyle {
   const a = item.annotations;
-  const lines = [a.underline || link ? "underline" : null, a.strikethrough ? "line-through" : null].filter(Boolean).join(" ");
+  const lines = [a?.underline || link ? "underline" : null, a?.strikethrough ? "line-through" : null].filter(Boolean).join(" ");
   return {
     // Spans set the family again; the host's nested Text does not inherit it.
     fontFamily: SANS,
-    fontWeight: a.bold ? "600" : item.type === "mention" ? "500" : undefined,
-    fontStyle: a.italic ? "italic" : undefined,
+    fontWeight: a?.bold ? "600" : item.type === "mention" ? "500" : undefined,
+    fontStyle: a?.italic ? "italic" : undefined,
     textDecorationLine: (lines || undefined) as TextStyle["textDecorationLine"],
     textDecorationColor: link ? theme.colors.foregroundMuted : undefined,
-    ...notionColor(a.color),
-    ...(a.code
+    ...(a?.color ? notionColor(a.color) : {}),
+    ...(a?.code
       ? {
           fontFamily: MONO,
           fontSize: 13.6,
@@ -809,7 +776,7 @@ function CodeBlock({ block }: { block: Block }) {
     rich_text: items = [],
   } = block.code as {
     language: string;
-    caption?: RichTextItem[];
+    caption?: RichItem[];
     rich_text?: RichItem[];
   };
   const code = plainText(items);
@@ -882,30 +849,71 @@ function CodeBlock({ block }: { block: Block }) {
   );
 }
 
-function ImageBlock({ url, caption }: { url: string; caption?: RichTextItem[] }) {
-  const { styles, theme } = useRender();
+function externalHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+function ImageBlock({ url, caption, external }: { url: string; caption?: RichItem[]; external: boolean }) {
+  const { styles, theme, loadExternalImages } = useRender();
+  const { t } = useTranslation(messages);
+  const [revealed, setRevealed] = useState(false);
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
+  const show = !external || loadExternalImages || revealed;
   useEffect(() => {
-    Image.getSize(
-      url,
-      (width, height) => setSize({ width, height }),
-      () => setSize(null),
-    );
+    setRevealed(false);
+    setSize(null);
   }, [url]);
   return (
     <View style={{ paddingVertical: 8 }}>
-      <Image
-        source={{ uri: url }}
-        resizeMode="contain"
-        accessibilityIgnoresInvertColors
-        style={{
-          width: "100%",
-          maxWidth: size?.width,
-          aspectRatio: size ? size.width / size.height : 16 / 9,
-          borderRadius: 2,
-          backgroundColor: size ? undefined : theme.colors.surface1,
-        }}
-      />
+      {show ? (
+        <Image
+          source={{ uri: url }}
+          resizeMode="contain"
+          accessibilityIgnoresInvertColors
+          onLoad={(event) => {
+            const source = event.nativeEvent?.source;
+            if (source?.width && source?.height) setSize({ width: source.width, height: source.height });
+          }}
+          style={{
+            width: "100%",
+            maxWidth: size?.width,
+            aspectRatio: size ? size.width / size.height : 16 / 9,
+            borderRadius: 2,
+            backgroundColor: size ? undefined : theme.colors.surface1,
+          }}
+        />
+      ) : (
+        <HoverPressable
+          colors={theme.colors}
+          onPress={() => setRevealed(true)}
+          accessibilityLabel={t("loadExternalImageFrom", { host: externalHost(url) })}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 12,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          <Icon name="Image" size={18} color={theme.colors.foregroundMuted} />
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: theme.colors.foreground, fontFamily: SANS, fontSize: 14, fontWeight: "500" }}>
+              {t("loadExternalImage")}
+            </Text>
+            <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontFamily: SANS, fontSize: 12 }}>
+              {externalHost(url)}
+            </Text>
+          </View>
+        </HoverPressable>
+      )}
       {caption?.length ? <RichText text={caption} style={[styles.muted, { paddingTop: 6 }]} /> : null}
     </View>
   );
@@ -973,7 +981,7 @@ function LinkRow({
   );
 }
 
-function LinkCard({ url, caption }: { url: string; caption?: RichTextItem[] }) {
+function LinkCard({ url, caption }: { url: string; caption?: RichItem[] }) {
   const ctx = useRender();
   const c = ctx.theme.colors;
   const id = notionIdFromUrl(url);
@@ -1014,7 +1022,7 @@ function TableBlock({ block }: { block: Block }) {
       <View style={{ borderWidth: 1, borderColor: c.border }}>
         {rows.map((row, r) => (
           <View key={row.id} style={{ flexDirection: "row" }}>
-            {(row.table_row?.cells ?? []).map((cell: RichTextItem[], i: number, cells: unknown[]) => {
+            {(row.table_row?.cells ?? []).map((cell: RichItem[], i: number, cells: unknown[]) => {
               const header = (columnHeader && r === 0) || (rowHeader && i === 0);
               return (
                 <View

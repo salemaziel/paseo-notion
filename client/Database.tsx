@@ -7,7 +7,7 @@ import type { DatabaseCell } from "../shared/notion";
 import { useNotionDatabase } from "./data";
 import { notionColor, SANS } from "./look";
 import { messages } from "./messages";
-import { HoverPressable, Notice, useValueText } from "./parts";
+import { Checkbox, HoverPressable, Notice, useValueText } from "./parts";
 
 type Colors = PluginTheme["colors"];
 
@@ -131,24 +131,7 @@ export function DatabaseView({
 function Cell({ cell, colors }: { cell: DatabaseCell; colors: Colors }) {
   const valueText = useValueText();
   if (cell.checked !== undefined) {
-    return (
-      <View
-        accessibilityRole="checkbox"
-        aria-checked={cell.checked}
-        style={{
-          width: 16,
-          height: 16,
-          borderRadius: 3,
-          borderWidth: 1.5,
-          borderColor: cell.checked ? "#2383e2" : colors.foregroundMuted,
-          backgroundColor: cell.checked ? "#2383e2" : undefined,
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        {cell.checked ? <Icon name="Check" size={12} color="#ffffff" /> : null}
-      </View>
-    );
+    return <Checkbox checked={cell.checked} colors={colors} muted accessible />;
   }
   if (cell.chips) {
     return (

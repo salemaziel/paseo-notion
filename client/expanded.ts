@@ -1,6 +1,7 @@
 import { useSettings } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { explorerSettings } from "../shared/settings";
+import { pruneExpanded } from "../shared/tree";
 
 type Expanded = Record<string, string[]>;
 
@@ -45,5 +46,9 @@ export function useExpanded(space: string | null, seed: readonly string[]) {
     toggle: (id: string) => set(expanded.has(id) ? list.filter((item) => item !== id) : [...list, id]),
     open: (ids: readonly string[]) => set([...list, ...ids.filter((id) => !expanded.has(id))]),
     close: (ids: readonly string[]) => set(list.filter((id) => !ids.includes(id))),
+    prune: (validPageIds: ReadonlySet<string>, validGroupIds: ReadonlySet<string>) => {
+      const next = pruneExpanded(list, validPageIds, validGroupIds);
+      if (next.length !== list.length) set(next);
+    },
   };
 }

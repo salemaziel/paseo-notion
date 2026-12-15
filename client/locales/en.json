@@ -7,6 +7,7 @@
   "retry": "Try again",
   "loading": "Loading",
   "saveFailed": "Couldn't save to Notion: {{message}}",
+  "pageNotLoaded": "Page data isn't loaded yet",
   "unsaved_one": "{{count}} unsaved change",
   "unsaved_other": "{{count}} unsaved changes",
   "refreshDiscards_one": "Press refresh again to drop {{count}} unsaved change",
@@ -106,5 +107,11 @@
   "emptyGroup": "Empty",
   "groupsSaveFailed": "Couldn't save groups",
   "groupPages_one": "{{count}} page",
-  "groupPages_other": "{{count}} pages"
+  "groupPages_other": "{{count}} pages",
+  "privacy": "Privacy",
+  "loadExternalImages": "Load external images automatically",
+  "loadExternalImagesHint": "Notion-hosted images always load. External images from other hosts wait until you click them unless this is on.",
+  "loadExternalImage": "Load external image",
+  "loadExternalImageFrom": "Load external image from {{host}}",
+  "settingsSaveFailed": "Couldn't save setting"
 }

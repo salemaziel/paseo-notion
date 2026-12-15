@@ -1,4 +1,4 @@
-import { useTranslation } from "@getpaseo/plugin/client";
+import { useSettings, useTranslation } from "@getpaseo/plugin/client";
 import {
   SettingsAction,
   SettingsCard,
@@ -6,9 +6,11 @@ import {
   type SettingsInputHandle,
   SettingsRow,
   SettingsSection,
+  SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
+import { readingSettings } from "../shared/settings";
 import { useAddToken, useNotionTokens, useRemoveToken } from "./data";
 import { messages } from "./messages";
 
@@ -16,6 +18,7 @@ export function ConnectionSettings() {
   const tokens = useNotionTokens();
   const addToken = useAddToken();
   const removeToken = useRemoveToken();
+  const reading = useSettings(readingSettings);
   const input = useRef<SettingsInputHandle>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const toast = useToast();
@@ -63,30 +66,52 @@ export function ConnectionSettings() {
     }
   };
 
+  const setLoadExternalImages = async (loadExternalImages: boolean) => {
+    if (reading.status !== "ready") return;
+    try {
+      await reading.save({ ...reading.values, loadExternalImages }, reading.revision);
+    } catch {
+      toast.error(t("settingsSaveFailed"));
+    }
+  };
+
   return (
-    <SettingsSection title={t("notionConnection")}>
-      <SettingsCard>
-        {tokens.data.map((item) => (
-          <SettingsAction
-            key={item.id}
-            label={item.error ? t("connectionError", { message: item.error }) : (item.name ?? t("unnamedWorkspace"))}
-            hint={`…${item.lastFour}`}
-            actionLabel={t("delete")}
-            disabled={busy}
-            onPress={() => void remove(item.id)}
+    <>
+      <SettingsSection title={t("notionConnection")}>
+        <SettingsCard>
+          {tokens.data.map((item) => (
+            <SettingsAction
+              key={item.id}
+              label={item.error ? t("connectionError", { message: item.error }) : (item.name ?? t("unnamedWorkspace"))}
+              hint={`…${item.lastFour}`}
+              actionLabel={t("delete")}
+              disabled={busy}
+              onPress={() => void remove(item.id)}
+            />
+          ))}
+          <SettingsInput
+            ref={input}
+            label={t("addTokenLabel")}
+            hint={t("addTokenHint")}
+            placeholder="ntn_..."
+            secureTextEntry
+            onChangeText={() => setSaveError(null)}
+            error={saveError}
           />
-        ))}
-        <SettingsInput
-          ref={input}
-          label={t("addTokenLabel")}
-          hint={t("addTokenHint")}
-          placeholder="ntn_..."
-          secureTextEntry
-          onChangeText={() => setSaveError(null)}
-          error={saveError}
-        />
-        <SettingsAction label={t("addToken")} actionLabel={t("add")} disabled={busy} onPress={() => void add()} />
-      </SettingsCard>
-    </SettingsSection>
+          <SettingsAction label={t("addToken")} actionLabel={t("add")} disabled={busy} onPress={() => void add()} />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title={t("privacy")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("loadExternalImages")}
+            hint={t("loadExternalImagesHint")}
+            value={reading.status === "ready" ? reading.values.loadExternalImages : false}
+            disabled={reading.status !== "ready" || reading.saving}
+            onValueChange={(next) => void setLoadExternalImages(next)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    </>
   );
 }

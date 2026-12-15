@@ -20,7 +20,7 @@ export function linkParents(nodes: NotionNode[]): NotionNode[] {
 }
 
 /** Database rows newest first, like a table sorted by last edit; everything else by title. */
-export function childrenByParent(nodes: readonly NotionNode[]): Map<string | null, NotionNode[]> {
+export function childrenByParent(nodes: readonly NotionNode[], locale?: string): Map<string | null, NotionNode[]> {
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const children = new Map<string | null, NotionNode[]>();
   for (const node of nodes) {
@@ -32,7 +32,7 @@ export function childrenByParent(nodes: readonly NotionNode[]): Map<string | nul
     if (parentId !== null && byId.get(parentId)?.kind === "database") {
       list.sort((a, b) => b.lastEdited.localeCompare(a.lastEdited));
     } else {
-      list.sort((a, b) => a.title.localeCompare(b.title, "ko"));
+      list.sort((a, b) => a.title.localeCompare(b.title, locale));
     }
   }
   return children;
@@ -103,6 +103,28 @@ export function groupedRows(
 /** The group whose heading holds `rootId`, given the groups as `groupedRows` places them. */
 export function groupOf(groups: readonly { id: string; pageIds: readonly string[] }[], rootId: string): string {
   return groups.find((group) => group.pageIds.includes(rootId))?.id ?? OTHERS_GROUP;
+}
+
+/** Drops expanded page IDs no longer in the tree and collapsed keys for groups that no longer exist. */
+export function pruneExpanded(
+  list: readonly string[],
+  validPageIds: ReadonlySet<string>,
+  validGroupIds: ReadonlySet<string>,
+): string[] {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const item of list) {
+    if (seen.has(item)) continue;
+    if (item.startsWith("collapsed:")) {
+      const groupId = item.slice("collapsed:".length);
+      if (groupId !== OTHERS_GROUP && !validGroupIds.has(groupId)) continue;
+    } else if (!validPageIds.has(item)) {
+      continue;
+    }
+    seen.add(item);
+    kept.push(item);
+  }
+  return kept;
 }
 
 export function searchRows(nodes: readonly NotionNode[], query: string, limit = 200): TreeRow[] {

@@ -7,10 +7,8 @@
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.*.md",
-    "index.client.ts",
     "index.client.tsx",
     "index.server.ts",
-    "index.server.tsx",
     "client/",
     "server/",
     "shared/",
@@ -18,7 +16,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --no-warnings --test shared/tree.test.mjs shared/edit.test.mjs shared/link.test.mjs server/token.test.mjs server/tokenStore.test.mjs"
+    "test": "node --experimental-strip-types --no-warnings --test shared/tree.test.mjs shared/edit.test.mjs shared/link.test.mjs server/token.test.mjs server/tokenStore.test.mjs server/limit.test.mjs server/notion.test.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.1",
@@ -32,6 +30,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/geongyu09/paseo-notion.git"
+    "url": "git+https://github.com/salemaziel/paseo-notion.git"
   }
 }

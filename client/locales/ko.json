@@ -7,6 +7,7 @@
   "retry": "다시 시도",
   "loading": "불러오는 중",
   "saveFailed": "노션에 저장하지 못했습니다: {{message}}",
+  "pageNotLoaded": "페이지 데이터를 아직 불러오지 못했습니다",
   "unsaved_other": "저장되지 않은 변경 {{count}}개",
   "refreshDiscards_other": "저장되지 않은 변경 {{count}}개를 버리려면 새로고침을 한 번 더 누르세요",
   "cannotMove": "하위 블록이 있는 블록은 옮기거나 바꿀 수 없습니다",
@@ -99,5 +100,11 @@
   "otherPages": "기타 페이지",
   "emptyGroup": "비어 있음",
   "groupsSaveFailed": "그룹을 저장하지 못했습니다",
-  "groupPages_other": "페이지 {{count}}개"
+  "groupPages_other": "페이지 {{count}}개",
+  "privacy": "개인정보 보호",
+  "loadExternalImages": "외부 이미지 자동 불러오기",
+  "loadExternalImagesHint": "노션에 올라간 이미지는 항상 불러옵니다. 외부 호스트 이미지는 이 옵션을 켜지 않으면 누를 때 불러옵니다.",
+  "loadExternalImage": "외부 이미지 불러오기",
+  "loadExternalImageFrom": "{{host}}에서 외부 이미지 불러오기",
+  "settingsSaveFailed": "설정을 저장하지 못했습니다"
 }

@@ -102,6 +102,39 @@ export function NodeIcon({ node, colors, size }: { node: NotionNode | undefined;
   );
 }
 
+export function Checkbox({
+  checked,
+  colors,
+  muted = false,
+  accessible = false,
+}: {
+  checked: boolean;
+  colors: Colors;
+  /** Uses muted border when unchecked (e.g. read-only database cells). */
+  muted?: boolean;
+  /** Sets checkbox accessibility role/state directly when not wrapped in a Pressable. */
+  accessible?: boolean;
+}) {
+  return (
+    <View
+      accessibilityRole={accessible ? "checkbox" : undefined}
+      aria-checked={accessible ? checked : undefined}
+      style={{
+        width: 16,
+        height: 16,
+        borderRadius: 3,
+        borderWidth: 1.5,
+        borderColor: checked ? colors.accent : muted ? colors.foregroundMuted : colors.foreground,
+        backgroundColor: checked ? colors.accent : undefined,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      {checked ? <Icon name="Check" size={12} color={colors.accentForeground} /> : null}
+    </View>
+  );
+}
+
 /** Centered message with an optional action, for loading, empty, and error states. */
 export function Notice({
   colors,

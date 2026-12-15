@@ -122,7 +122,10 @@ export function useEditor(space: string | null, id: string): BlockEditor {
 
   const send = (change: BlockChange, done?: (block: Block | null) => void, entry: Unsaved = { op: "other", change, done }) => {
     const pageId = page()?.id;
-    if (!pageId) return;
+    if (!pageId) {
+      toast.error(t("saveFailed", { message: t("pageNotLoaded") }));
+      return;
+    }
     session.saving += 1;
     sessionsChanged();
     const generation = session.generation;
