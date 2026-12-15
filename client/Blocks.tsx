@@ -2,28 +2,20 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useSettings, useTranslation } from "@getpaseo/plugin/client";
 import { openLink } from "./link";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Image, Pressable, type StyleProp, StyleSheet, Text, TextInput, type TextStyle, View, type ViewStyle } from "react-native";
-import {
-  blockPrefix,
-  type EditableType,
-  slashCommand,
-  editRichText,
-  fromMarkdown,
-  LIST_TYPES,
-  plainText,
-  type RichItem,
-  toMarkdown,
-  TURN_INTO,
-} from "../shared/edit";
+import { createContext, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
+import { Image, Pressable, type StyleProp, Text, type TextStyle, View, type ViewStyle } from "react-native";
+import { LIST_TYPES, plainText, type RichItem } from "../shared/edit";
 import type { NotionNode } from "../shared/notion";
 import { readingSettings } from "../shared/settings";
 import { listMarker, notionIdFromUrl } from "../shared/tree";
-import type { BlockAction, BlockEditor } from "./editor";
+import type { BlockEditor } from "./editor";
+import { InlineInput, type InputKeys } from "./InlineInput";
 import { MONO, notionColor, SANS } from "./look";
 import { messages } from "./messages";
 import { Checkbox, HoverPressable, NodeIcon } from "./parts";
 import { hasTextSelection } from "./web";
+
+export { InlineInput };
 
 // Notion block JSON, read field by field below.
 export type Block = {
@@ -412,7 +404,7 @@ function RichText({ text, style, onPress }: { text: RichItem[] | undefined; styl
 
 /** A block's text; pressing it opens the text in an input, and links inside still open. */
 function BlockText({ block, style }: { block: Block; style: StyleProp<TextStyle> }) {
-  const { editor } = useRender();
+  const { editor, theme } = useRender();
   const items: RichItem[] | undefined = block[block.type]?.rich_text;
   if (!editor || editor.editing !== block.id) {
     return <RichText text={items} style={style} onPress={editor ? () => hasTextSelection() || editor.start(block.id) : undefined} />;
@@ -423,6 +415,7 @@ function BlockText({ block, style }: { block: Block; style: StyleProp<TextStyle>
       key={`${block.type}:${editor.epoch}`}
       initial={(items ?? []) as RichItem[]}
       style={style}
+      colors={theme.colors}
       onSave={(richText) => editor.save(block, richText)}
       onStop={() => editor.stop(block.id)}
       // Enter on an empty list item ends the list, as in Notion.
@@ -441,262 +434,6 @@ const blockKeys = (editor: BlockEditor, block: Block): InputKeys => ({
   act: (action, richText) => editor.act(block, action, richText),
   insert: (type) => editor.insertAfter(block, type),
 });
-
-/** The block shortcuts of an input; the first two return true when the block changed, which ends the input. */
-interface InputKeys {
-  turnInto(type: EditableType, richText: RichItem[]): boolean;
-  act(action: BlockAction, richText: RichItem[]): boolean;
-  /** Adds a block of this type below. */
-  insert(type: EditableType): void;
-}
-
-// On the web the key event is the DOM one, which also has the modifiers, the physical key, and the caret.
-type KeyEvent = {
-  key: string;
-  code?: string;
-  metaKey?: boolean;
-  ctrlKey?: boolean;
-  altKey?: boolean;
-  shiftKey?: boolean;
-  target?: { selectionStart?: number; selectionEnd?: number };
-};
-// By physical key, so they work while a Korean input method is on.
-const MARK_KEYS: Record<string, string> = { KeyB: "**", KeyI: "*", KeyE: "`" };
-
-/**
- * Edits text where it is shown, as Markdown so its formatting can be seen and changed. A hidden copy
- * of the text sizes the box, so the input grows and shrinks with it. Enter finishes (Shift+Enter
- * breaks the line), Escape or leaving the input saves. `literal` edits the bare text instead, with
- * Enter breaking the line: for code, and for titles where `*` is just a character.
- * Paseo itself takes Cmd+B, Cmd+E, Cmd+K, and Cmd+Shift+Up/Down before any input sees them, so those
- * work with Ctrl in place of Cmd, and moving also with Option+Shift+Up/Down.
- * With `keys` it takes Notion's shortcuts: Cmd+B/I/E/Shift+S/K write the Markdown markers, `# ` and
- * the other prefixes or Cmd+Option+0-8 change the block type, Tab and Shift+Tab indent, Cmd+Shift+Up/Down
- * move the block, Cmd+D duplicates it, Cmd+Enter checks a to-do, and Up/Down at the text's edge change block.
- */
-export function InlineInput({
-  initial,
-  style,
-  onSave,
-  onStop,
-  onEnter,
-  onEmptyBackspace,
-  literal,
-  breakOnEnter,
-  keys,
-}: {
-  initial: readonly RichItem[];
-  literal?: boolean;
-  breakOnEnter?: boolean;
-  style: StyleProp<TextStyle>;
-  onSave(richText: RichItem[]): void;
-  onStop(): void;
-  onEnter?(empty: boolean): void;
-  onEmptyBackspace?(): void;
-  keys?: InputKeys;
-}) {
-  const [text, setText] = useState(() => (literal ? plainText(initial) : toMarkdown(initial)));
-  // The caret starts at the end, then follows the user.
-  const [caret, setCaret] = useState<{ start: number; end: number } | undefined>({ start: text.length, end: text.length });
-  const saved = useRef(text);
-  const input = useRef<TextInput>(null);
-  // Set once a shortcut changed this block: a new input opens on it with the text, so this one saves nothing more.
-  const gone = useRef(false);
-  const current = (value = text) => (literal ? editRichText(initial, value) : fromMarkdown(value, initial));
-  const commit = () => {
-    if (gone.current || text === saved.current) return;
-    saved.current = text;
-    onSave(current());
-  };
-  const act = (action: BlockAction) => {
-    commit();
-    if (keys?.act(action, current())) gone.current = true;
-  };
-  const edit = (next: string, start: number, end = start) => {
-    setText(next);
-    setCaret({ start, end });
-  };
-  // The `/` menu; Escape closes it for the text as it is now.
-  const [closedAt, setClosedAt] = useState<string | null>(null);
-  const [pick, setPick] = useState(0);
-  const slash = keys && !literal && closedAt !== text ? slashCommand(text) : null;
-  const options = slash?.items ?? [];
-  const choose = (type: EditableType) => {
-    if (!slash || !keys) return;
-    const rest = text.slice(0, slash.start);
-    // In an empty block the command changes the block; after text it adds a block below.
-    if (rest === "" && keys.turnInto(type, [])) return void (gone.current = true);
-    setText(rest);
-    if (rest === "") return;
-    saved.current = rest;
-    onSave(current(rest));
-    keys.insert(type);
-  };
-  return (
-    <View>
-      <View>
-        <Text aria-hidden style={[style, { opacity: 0 }]}>
-          {text.endsWith("\n") || !text ? `${text} ` : text}
-        </Text>
-        <TextInput
-          ref={input}
-          autoFocus
-          multiline
-          blurOnSubmit={!breakOnEnter}
-          value={text}
-          selection={caret}
-          onChangeText={(next) => {
-            const prefix = keys && !gone.current && !literal && !blockPrefix(text) ? blockPrefix(next) : null;
-            const turned = !!prefix && !!keys?.turnInto(prefix.type, current(prefix.rest));
-            if (turned) gone.current = true;
-            setCaret(undefined);
-            setText(turned ? prefix!.rest : next);
-          }}
-          onSelectionChange={() => setCaret(undefined)}
-          onSubmitEditing={
-            breakOnEnter
-              ? undefined
-              : () => {
-                  commit();
-                  onEnter?.(text === "");
-                }
-          }
-          onKeyPress={(event) => {
-            const e = event.nativeEvent as KeyEvent;
-            const { key, code = "" } = e;
-            const mod = e.metaKey || e.ctrlKey;
-            const start = e.target?.selectionStart ?? text.length;
-            const end = e.target?.selectionEnd ?? start;
-            // Also kept from the app's own shortcuts on the same keys.
-            const take = () => {
-              event.preventDefault();
-              event.stopPropagation();
-            };
-            if (options.length && ["ArrowDown", "ArrowUp", "Enter", "Escape"].includes(key)) {
-              take();
-              const at = Math.min(pick, options.length - 1);
-              if (key === "Enter") choose(options[at].type);
-              else if (key === "Escape") setClosedAt(text);
-              else setPick((at + (key === "ArrowDown" ? 1 : options.length - 1)) % options.length);
-            } else if (key === "Escape") input.current?.blur();
-            else if (key === "Backspace" && text === "" && onEmptyBackspace) {
-              // Focus moves to the previous block inside this key press; without this the key would also delete its last character.
-              event.preventDefault();
-              saved.current = text;
-              onEmptyBackspace();
-            } else if (key === "Tab" && breakOnEnter) {
-              take();
-              edit(`${text.slice(0, start)}\t${text.slice(end)}`, start + 1);
-            } else if (keys && key === "Tab") {
-              take();
-              act(e.shiftKey ? "outdent" : "indent");
-            } else if (keys && (mod || e.altKey) && e.shiftKey && (key === "ArrowUp" || key === "ArrowDown")) {
-              take();
-              act(key === "ArrowUp" ? "up" : "down");
-            } else if (
-              keys &&
-              !mod &&
-              !e.shiftKey &&
-              !e.altKey &&
-              start === end &&
-              (key === "ArrowUp" ? start === 0 : key === "ArrowDown" && start === text.length)
-            ) {
-              take();
-              act(key === "ArrowUp" ? "previous" : "next");
-            } else if (keys && mod && e.altKey && /^Digit[0-8]$/.test(code)) {
-              take();
-              if (keys.turnInto(TURN_INTO[Number(code[5])], current())) gone.current = true;
-            } else if (keys && mod && key === "Enter") {
-              take();
-              act("check");
-            } else if (keys && mod && code === "KeyD") {
-              take();
-              act("duplicate");
-            } else if (mod && !literal && !e.altKey) {
-              const sign = e.shiftKey ? (code === "KeyS" || code === "KeyX" ? "~~" : undefined) : MARK_KEYS[code];
-              const picked = text.slice(start, end);
-              if (sign) {
-                take();
-                // An odd run of stars before the selection is italic; an even one is only bold.
-                const on =
-                  sign === "*"
-                    ? /\**$/.exec(text.slice(0, start))![0].length % 2 === 1 && text[end] === "*"
-                    : text.slice(start - sign.length, start) === sign && text.slice(end, end + sign.length) === sign;
-                const size = sign.length;
-                if (on) edit(text.slice(0, start - size) + picked + text.slice(end + size), start - size, end - size);
-                else edit(text.slice(0, start) + sign + picked + sign + text.slice(end), start + size, end + size);
-              } else if (code === "KeyK" && !e.shiftKey) {
-                take();
-                // The caret waits inside the parentheses for the address.
-                edit(`${text.slice(0, start)}[${picked}]()${text.slice(end)}`, end + 3);
-              }
-            }
-          }}
-          onBlur={() => {
-            commit();
-            // A press on the menu takes the focus first; the input stays for it.
-            if (!options.length) onStop();
-          }}
-          style={[style, StyleSheet.absoluteFill, { overflow: "hidden", outlineWidth: 0 }]}
-        />
-      </View>
-      {options.length ? <SlashMenu options={options} pick={Math.min(pick, options.length - 1)} onChoose={choose} /> : null}
-    </View>
-  );
-}
-
-function SlashMenu({
-  options,
-  pick,
-  onChoose,
-}: {
-  options: readonly { type: EditableType }[];
-  pick: number;
-  onChoose(type: EditableType): void;
-}) {
-  const c = useRender().theme.colors;
-  const { t } = useTranslation(messages);
-  return (
-    <View
-      accessibilityRole="menu"
-      style={{
-        alignSelf: "flex-start",
-        minWidth: 220,
-        marginTop: 4,
-        padding: 4,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: c.border,
-        backgroundColor: c.surface0,
-      }}
-    >
-      {options.map((item, i) => (
-        <Pressable
-          key={item.type}
-          accessibilityRole="menuitem"
-          onPress={() => onChoose(item.type)}
-          style={{
-            paddingHorizontal: 8,
-            paddingVertical: 5,
-            borderRadius: 4,
-            backgroundColor: i === pick ? c.surface1 : undefined,
-          }}
-        >
-          <Text
-            style={{
-              fontFamily: SANS,
-              fontSize: 14,
-              lineHeight: 20,
-              color: c.foreground,
-            }}
-          >
-            {t(`block.${item.type}`)}
-          </Text>
-        </Pressable>
-      ))}
-    </View>
-  );
-}
 
 function linkAction(item: RichItem, ctx: RenderContext): (() => void) | undefined {
   const mentioned = item.mention?.page?.id ?? item.mention?.database?.id;
