@@ -71,10 +71,11 @@ export function InlineInput({
     setText(next);
     setCaret({ start, end });
   };
-  // The `/` menu; Escape closes it for the text as it is now.
+  // The `/` menu; Escape closes it for the text as it is now. It needs `colors` to be drawn, and without
+  // it there is no menu at all, so its keys are never taken by a menu nobody can see.
   const [closedAt, setClosedAt] = useState<string | null>(null);
   const [pick, setPick] = useState(0);
-  const slash = keys && !literal && closedAt !== text ? slashCommand(text) : null;
+  const slash = keys && colors && !literal && closedAt !== text ? slashCommand(text) : null;
   const options = slash?.items ?? [];
   const choose = (type: EditableType) => {
     if (!slash || !keys) return;

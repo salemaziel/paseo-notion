@@ -29,7 +29,7 @@ export type KeyCommand =
   | { kind: "slashClose"; stop: true }
   | { kind: "slashMove"; index: number; stop: true }
   | { kind: "blur"; stop: false }
-  | { kind: "emptyBackspace"; stop: false; preventDefault: true }
+  | { kind: "emptyBackspace"; stop: false }
   | { kind: "edit"; text: string; start: number; end: number; stop: true }
   | { kind: "act"; action: BlockAction; stop: true }
   | { kind: "turnInto"; type: EditableType; stop: true };
@@ -102,7 +102,7 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   {
     name: "emptyBackspace",
     match: (e, s) => e.key === "Backspace" && s.text === "" && s.hasEmptyBackspace,
-    run: () => ({ kind: "emptyBackspace", stop: false, preventDefault: true }),
+    run: () => ({ kind: "emptyBackspace", stop: false }),
   },
   {
     name: "codeTab",
@@ -153,11 +153,12 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   },
   {
     name: "markdownMark",
-    match: (e, s) => e.mod && !s.literal && !e.alt && (e.shift ? e.code === "KeyS" || e.code === "KeyX" : e.code in MARK_KEYS),
-    run: (e, s) => {
-      const sign = e.shift ? "~~" : MARK_KEYS[e.code];
-      return sign ? toggleMark(s.text, s.start, s.end, sign) : null;
-    },
+    match: (e, s) =>
+      e.mod &&
+      !s.literal &&
+      !e.alt &&
+      (e.shift ? e.code === "KeyS" || e.code === "KeyX" : Object.prototype.hasOwnProperty.call(MARK_KEYS, e.code)),
+    run: (e, s) => toggleMark(s.text, s.start, s.end, e.shift ? "~~" : MARK_KEYS[e.code]),
   },
   {
     name: "markdownLink",

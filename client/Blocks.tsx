@@ -15,7 +15,6 @@ import { messages } from "./messages";
 import { Checkbox, HoverPressable, NodeIcon } from "./parts";
 import { hasTextSelection } from "./web";
 
-export { InlineInput };
 
 // Notion block JSON, read field by field below.
 export type Block = {
@@ -422,14 +421,14 @@ function BlockText({ block, style }: { block: Block; style: StyleProp<TextStyle>
       onEnter={(empty) =>
         (empty && LIST_TYPES.includes(block.type) && editor.turnInto(block, "paragraph", [])) || editor.insertAfter(block)
       }
-      keys={blockKeys(editor, block)}
+      keys={inputKeys(editor, block)}
       // Deleting a block deletes its children, so Backspace removes only childless blocks.
       onEmptyBackspace={block.has_children ? undefined : () => editor.remove(block)}
     />
   );
 }
 
-const blockKeys = (editor: BlockEditor, block: Block): InputKeys => ({
+const inputKeys = (editor: BlockEditor, block: Block): InputKeys => ({
   turnInto: (type, richText) => editor.turnInto(block, type, richText),
   act: (action, richText) => editor.act(block, action, richText),
   insert: (type) => editor.insertAfter(block, type),
@@ -537,7 +536,7 @@ function CodeBlock({ block }: { block: Block }) {
               onSave={(richText) => editor.save(block, richText)}
               key={editor.epoch}
               onStop={() => editor.stop(block.id)}
-              keys={blockKeys(editor, block)}
+              keys={inputKeys(editor, block)}
             />
           </View>
         ) : (

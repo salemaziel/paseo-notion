@@ -46,11 +46,7 @@ test("slash menu takes priority for ArrowDown, ArrowUp, Enter, and Escape", () =
 
 test("Escape blurs when slash menu is closed; Backspace removes empty childless block", () => {
   assert.deepEqual(resolveKey({ key: "Escape" }, state()), { kind: "blur", stop: false });
-  assert.deepEqual(resolveKey({ key: "Backspace" }, state({ text: "" })), {
-    kind: "emptyBackspace",
-    stop: false,
-    preventDefault: true,
-  });
+  assert.deepEqual(resolveKey({ key: "Backspace" }, state({ text: "" })), { kind: "emptyBackspace", stop: false });
   assert.equal(resolveKey({ key: "Backspace" }, state({ text: "", hasEmptyBackspace: false })), null);
   assert.equal(resolveKey({ key: "Backspace" }, state({ text: "x" })), null);
 });
@@ -158,4 +154,51 @@ test("markdown mark shortcuts toggle wrapping and respect italic vs bold stars a
   // Disabled in literal mode
   assert.equal(resolveKey({ key: "b", code: "KeyB", metaKey: true }, state({ literal: true, start: 0, end: 5 })), null);
   assert.equal(resolveKey({ key: "k", code: "KeyK", metaKey: true }, state({ literal: true, start: 0, end: 5 })), null);
+});
+
+test("earlier bindings win where two could match", () => {
+  // An open slash menu takes Escape before it can blur the input.
+  assert.deepEqual(resolveKey({ key: "Escape" }, state({ text: "/h", slashCount: 1 })), { kind: "slashClose", stop: true });
+  // Code blocks have keys too, but Tab types a tab there instead of indenting.
+  assert.equal(resolveKey({ key: "Tab", shiftKey: true }, state({ text: "", start: 0, end: 0, breakOnEnter: true })).kind, "edit");
+  // With the menu closed, Enter is left to the input.
+  assert.equal(resolveKey({ key: "Enter" }, state()), null);
+});
+
+test("an input without block keys only gets the marks and Escape", () => {
+  const plain = state({ hasKeys: false });
+  assert.equal(resolveKey({ key: "Tab" }, plain), null);
+  assert.equal(resolveKey({ key: "1", code: "Digit1", metaKey: true, altKey: true }, plain), null);
+  assert.equal(resolveKey({ key: "d", code: "KeyD", metaKey: true }, plain), null);
+  assert.equal(resolveKey({ key: "Enter", metaKey: true }, plain), null);
+  assert.equal(resolveKey({ key: "ArrowUp", metaKey: true, shiftKey: true }, plain), null);
+  assert.equal(resolveKey({ key: "ArrowUp" }, state({ hasKeys: false, start: 0, end: 0 })), null);
+  assert.deepEqual(resolveKey({ key: "Escape" }, plain), { kind: "blur", stop: false });
+  assert.equal(resolveKey({ key: "b", code: "KeyB", metaKey: true }, state({ hasKeys: false, start: 0, end: 5 })).kind, "edit");
+});
+
+test("Up and Down change block only from a bare caret at the text's edge", () => {
+  assert.equal(resolveKey({ key: "ArrowUp" }, state({ text: "abc", start: 0, end: 2 })), null);
+  assert.equal(resolveKey({ key: "ArrowDown" }, state({ text: "abc", start: 1, end: 3 })), null);
+  assert.equal(resolveKey({ key: "ArrowUp", altKey: true }, state({ text: "abc", start: 0, end: 0 })), null);
+  assert.equal(resolveKey({ key: "ArrowUp", shiftKey: true }, state({ text: "abc", start: 0, end: 0 })), null);
+  assert.equal(resolveKey({ key: "ArrowDown", ctrlKey: true }, state({ text: "abc", start: 3, end: 3 })), null);
+});
+
+test("shortcut keys outside the table do nothing", () => {
+  const word = state({ text: "hi", start: 0, end: 2 });
+  assert.equal(resolveKey({ key: "0", code: "Digit0", metaKey: true, altKey: true }, state()).kind, "turnInto");
+  assert.equal(resolveKey({ key: "8", code: "Digit8", metaKey: true, altKey: true }, state()).kind, "turnInto");
+  assert.equal(resolveKey({ key: "9", code: "Digit9", metaKey: true, altKey: true }, state()), null);
+  assert.equal(resolveKey({ key: "b", code: "KeyB", altKey: true }, word), null);
+  assert.equal(resolveKey({ key: "b", code: "KeyB", metaKey: true, altKey: true }, word), null);
+  assert.equal(resolveKey({ key: "K", code: "KeyK", metaKey: true, shiftKey: true }, word), null);
+  assert.equal(resolveKey({ key: "x", code: "toString", metaKey: true }, word), null);
+  assert.deepEqual(resolveKey({ key: "X", code: "KeyX", metaKey: true, shiftKey: true }, word), {
+    kind: "edit",
+    text: "~~hi~~",
+    start: 2,
+    end: 4,
+    stop: true,
+  });
 });
