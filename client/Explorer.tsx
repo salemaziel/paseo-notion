@@ -72,6 +72,12 @@ export function createExplorer(actions: ExplorerActions) {
       // Only a newly shown page should expand its ancestors, not a manual collapse.
     }, [activeId, byId, branches.ready, groupState.status]);
 
+    // Drop expanded IDs for deleted/unshared pages and collapsed keys for removed groups.
+    useEffect(() => {
+      if (query.data?.status !== "ready" || !branches.ready || groupState.status !== "ready") return;
+      branches.prune(new Set(byId.keys()), new Set(filed.groups.map((group) => group.id)));
+    }, [query.data?.status, byId, branches.ready, groupState.status, filed.groups]);
+
     const rows = useMemo<ExplorerRow[]>(() => {
       if (search.trim()) return searchRows(nodes, search);
       if (grouped) return groupedRows(children, expanded, filed.groups, filed.showOthers, t("otherPages"));

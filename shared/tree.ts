@@ -105,6 +105,28 @@ export function groupOf(groups: readonly { id: string; pageIds: readonly string[
   return groups.find((group) => group.pageIds.includes(rootId))?.id ?? OTHERS_GROUP;
 }
 
+/** Drops expanded page IDs no longer in the tree and collapsed keys for groups that no longer exist. */
+export function pruneExpanded(
+  list: readonly string[],
+  validPageIds: ReadonlySet<string>,
+  validGroupIds: ReadonlySet<string>,
+): string[] {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const item of list) {
+    if (seen.has(item)) continue;
+    if (item.startsWith("collapsed:")) {
+      const groupId = item.slice("collapsed:".length);
+      if (groupId !== OTHERS_GROUP && !validGroupIds.has(groupId)) continue;
+    } else if (!validPageIds.has(item)) {
+      continue;
+    }
+    seen.add(item);
+    kept.push(item);
+  }
+  return kept;
+}
+
 export function searchRows(nodes: readonly NotionNode[], query: string, limit = 200): TreeRow[] {
   const needle = query.trim().toLocaleLowerCase();
   const byId = new Map(nodes.map((node) => [node.id, node]));

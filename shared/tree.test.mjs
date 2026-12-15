@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ancestry, childrenByParent, collapsedKey, groupedRows, groupOf, linkParents, listMarker, notionIdFromUrl, searchRows, visibleRows } from "./tree.ts";
+import { ancestry, childrenByParent, collapsedKey, groupedRows, groupOf, linkParents, listMarker, notionIdFromUrl, pruneExpanded, searchRows, visibleRows } from "./tree.ts";
 
 const node = (id, extra = {}) => ({
   id,
@@ -99,4 +99,10 @@ test("childrenByParent uses the caller locale instead of hard-coding Korean", ()
   const de = childrenByParent(nodes, "de").get(null).map((n) => n.id);
   assert.deepEqual(sv, ["a", "z", "ä"]);
   assert.deepEqual(de, ["a", "ä", "z"]);
+});
+
+test("pruneExpanded drops deleted pages and removed groups while keeping active IDs and others", () => {
+  const input = ["p1", "gone-page", "p1", collapsedKey("g1"), collapsedKey("gone-group"), collapsedKey("others")];
+  const pruned = pruneExpanded(input, new Set(["p1", "p2"]), new Set(["g1"]));
+  assert.deepEqual(pruned, ["p1", collapsedKey("g1"), collapsedKey("others")]);
 });
