@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { EDITABLE_TYPES } from "./edit";
+import { EDITABLE_TYPES, type RichItem } from "./edit";
 
 // Notion IDs, dashed or not; checked because they go into request paths.
 const notionId = z.string().regex(/^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i);
@@ -89,16 +89,163 @@ export const indexRpc = defineRpc({
   ]),
 });
 
+const annotations = z.object({
+  bold: z.boolean(),
+  italic: z.boolean(),
+  strikethrough: z.boolean(),
+  underline: z.boolean(),
+  code: z.boolean(),
+  color: z.string(),
+});
+
+// Notion's response objects are read loosely throughout: fields this plugin does not name are kept as sent.
+const notionMentionSchema = z.looseObject({
+  type: z.string(),
+  page: z.looseObject({ id: z.string() }).optional(),
+  database: z.looseObject({ id: z.string() }).optional(),
+});
+
+/** A Notion rich text item as returned by the API. */
+export const richItemSchema: z.ZodType<RichItem> = z.looseObject({
+  type: z.string(),
+  plain_text: z.string(),
+  href: z.string().nullable().optional(),
+  annotations: annotations.loose().optional(),
+  text: z.looseObject({ content: z.string(), link: z.looseObject({ url: z.string() }).nullable() }).optional(),
+  mention: notionMentionSchema.optional(),
+  equation: z.looseObject({ expression: z.string() }).optional(),
+});
+const richItems = z.array(richItemSchema);
+
+export const notionParentSchema = z.looseObject({
+  type: z.string(),
+  page_id: z.string().optional(),
+  block_id: z.string().optional(),
+  database_id: z.string().optional(),
+  data_source_id: z.string().optional(),
+});
+export type NotionParent = z.infer<typeof notionParentSchema>;
+
+const notionIconSchema = z.looseObject({
+  type: z.string(),
+  emoji: z.string().optional(),
+  external: z.looseObject({ url: z.string() }).optional(),
+  file: z.looseObject({ url: z.string() }).optional(),
+  custom_emoji: z.looseObject({ id: z.string() }).optional(),
+});
+export type NotionIcon = z.infer<typeof notionIconSchema>;
+
+/**
+ * The type-specific payload of a block (`block[block.type]`): every field the plugin reads or edits is checked,
+ * so the client can trust these types. Image, video, audio, file and pdf blocks keep their media here too.
+ */
+const notionBlockPayloadSchema = z.looseObject({
+  rich_text: richItems.optional(),
+  caption: richItems.optional(),
+  cells: z.array(richItems).optional(),
+  color: z.string().optional(),
+  checked: z.boolean().optional(),
+  is_toggleable: z.boolean().optional(),
+  icon: notionIconSchema.nullable().optional(),
+  language: z.string().optional(),
+  type: z.string().optional(),
+  external: z.looseObject({ url: z.string() }).optional(),
+  file: z.looseObject({ url: z.string() }).optional(),
+  name: z.string().optional(),
+  url: z.string().optional(),
+  title: z.string().optional(),
+  page_id: z.string().optional(),
+  database_id: z.string().optional(),
+  data_source_id: z.string().optional(),
+  expression: z.string().optional(),
+  width_ratio: z.number().optional(),
+  has_column_header: z.boolean().optional(),
+  has_row_header: z.boolean().optional(),
+});
+export type NotionBlockPayload = z.infer<typeof notionBlockPayloadSchema>;
+/** File or external media inside image, video, audio, file and pdf blocks. */
+export type NotionMedia = Pick<NotionBlockPayload, "type" | "external" | "file" | "caption" | "name">;
+
+/** A Notion block object as returned by `notion.page` and `notion.edit`. */
+export interface NotionBlock {
+  id: string;
+  type: string;
+  has_children?: boolean;
+  children?: NotionBlock[];
+  parent?: NotionParent;
+  paragraph?: NotionBlockPayload;
+  heading_1?: NotionBlockPayload;
+  heading_2?: NotionBlockPayload;
+  heading_3?: NotionBlockPayload;
+  heading_4?: NotionBlockPayload;
+  bulleted_list_item?: NotionBlockPayload;
+  numbered_list_item?: NotionBlockPayload;
+  to_do?: NotionBlockPayload;
+  toggle?: NotionBlockPayload;
+  quote?: NotionBlockPayload;
+  callout?: NotionBlockPayload;
+  code?: NotionBlockPayload;
+  image?: NotionBlockPayload;
+  video?: NotionBlockPayload;
+  audio?: NotionBlockPayload;
+  file?: NotionBlockPayload;
+  pdf?: NotionBlockPayload;
+  bookmark?: NotionBlockPayload;
+  embed?: NotionBlockPayload;
+  link_preview?: NotionBlockPayload;
+  child_page?: NotionBlockPayload;
+  child_database?: NotionBlockPayload;
+  link_to_page?: NotionBlockPayload;
+  table?: NotionBlockPayload;
+  table_row?: NotionBlockPayload;
+  column?: NotionBlockPayload;
+  equation?: NotionBlockPayload;
+  [key: string]: unknown;
+}
+
+/** Checks a block Notion sent, including its type-specific payload. The server runs it; see `page` below. */
+export const notionBlockSchema: z.ZodType<NotionBlock> = z.lazy(() =>
+  z
+    .looseObject({
+      id: z.string(),
+      type: z.string(),
+      has_children: z.boolean().optional(),
+      children: z.array(notionBlockSchema).optional(),
+      parent: notionParentSchema.optional(),
+    })
+    .superRefine((block, ctx) => {
+      const payload = block[block.type];
+      if (payload === undefined) return;
+      const checked = notionBlockPayloadSchema.safeParse(payload);
+      if (checked.success) return;
+      for (const issue of checked.error.issues) {
+        ctx.addIssue({ code: "custom", message: issue.message, path: [block.type, ...issue.path] });
+      }
+    }),
+);
+
+/** The type-specific payload (`block[block.type]`), which `notionBlockSchema` checked on the server. */
+export function blockData(block: NotionBlock): NotionBlockPayload {
+  const raw = block[block.type];
+  return raw && typeof raw === "object" ? (raw as NotionBlockPayload) : {};
+}
+
+/*
+ * The server checks blocks and title items against the schemas above before it answers, so the app takes
+ * them as sent instead of walking a large page's whole tree a second time.
+ */
+const checkedBlock = z.custom<NotionBlock>();
+
 const page = z.object({
   id: z.string(),
   title: z.string(),
   /** The title as rich text, so editing it keeps its mentions and formatting. */
-  titleRich: z.array(z.unknown()),
+  titleRich: z.array(z.custom<RichItem>()),
   icon: z.string().nullable(),
   url: z.string(),
   properties: z.array(value.extend({ name: z.string() })),
   /** Notion block objects; blocks with children carry them in `children`. */
-  blocks: z.array(z.unknown()),
+  blocks: z.array(checkedBlock),
 });
 export type NotionPage = z.infer<typeof page>;
 
@@ -129,14 +276,6 @@ export const databaseRpc = defineRpc({
 });
 export type NotionDatabase = z.infer<typeof databaseRpc.output>;
 
-const annotations = z.object({
-  bold: z.boolean(),
-  italic: z.boolean(),
-  strikethrough: z.boolean(),
-  underline: z.boolean(),
-  code: z.boolean(),
-  color: z.string(),
-});
 /** Rich text in Notion's request form, as `richTextRequest` builds it. */
 const richText = z.array(
   z.discriminatedUnion("type", [
@@ -197,5 +336,5 @@ export const editRpc = defineRpc({
    * The block as Notion saved it; null for deletes and title changes. `removeFailed` is set when an
    * insert made its block but could not delete the one it replaces, which still needs deleting.
    */
-  output: z.object({ block: z.unknown().nullable(), removeFailed: z.string().optional() }),
+  output: z.object({ block: checkedBlock.nullable(), removeFailed: z.string().optional() }),
 });

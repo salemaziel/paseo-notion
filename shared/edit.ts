@@ -92,6 +92,13 @@ export interface Annotations {
   color: string;
 }
 
+export interface NotionMention {
+  type: string;
+  page?: { id: string };
+  database?: { id: string };
+  [key: string]: unknown;
+}
+
 /** A Notion rich text item as the API returns it; edits keep this shape so the page can render them. */
 export interface RichItem {
   type: string;
@@ -99,7 +106,7 @@ export interface RichItem {
   href?: string | null;
   annotations?: Annotations;
   text?: { content: string; link: { url: string } | null };
-  mention?: Record<string, any> & { type: string };
+  mention?: NotionMention;
   equation?: { expression: string };
 }
 

@@ -438,3 +438,96 @@ test("describeWorkspace does not wait long for a slow refresh", async () => {
     }
   });
 });
+
+const { notionBlockSchema, richItemSchema } = await import("../shared/notion.ts");
+
+const plain = (content) => ({
+  type: "text",
+  plain_text: content,
+  href: null,
+  annotations: { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: "default" },
+  text: { content, link: null },
+});
+
+test("the block schema checks the fields the plugin reads and keeps the rest as sent", () => {
+  const block = {
+    object: "block",
+    id: "b1",
+    type: "paragraph",
+    created_time: "2026-12-10T00:00:00.000Z",
+    paragraph: { rich_text: [{ ...plain("Hi"), future_field: 1 }], color: "default", future_field: true },
+  };
+  assert.deepEqual(notionBlockSchema.parse(block), block);
+  assert.deepEqual(notionBlockSchema.parse({ id: "b2", type: "synced_block", synced_block: { synced_from: null } }), {
+    id: "b2",
+    type: "synced_block",
+    synced_block: { synced_from: null },
+  });
+  const bad = notionBlockSchema.safeParse({ id: "b3", type: "to_do", to_do: { rich_text: [], checked: "yes" } });
+  assert.equal(bad.success, false);
+  assert.deepEqual(bad.error.issues[0].path, ["to_do", "checked"]);
+  assert.equal(richItemSchema.safeParse({ plain_text: "no type" }).success, false);
+});
+
+test("getPage shows a block that fails the schema as unsupported and still loads the rest", async () => {
+  await withEnv(async () => {
+    const token = "ntn_test_malformed_block";
+    const pageId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa9";
+    const badId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb9";
+    const parent = { type: "page_id", page_id: pageId };
+    const good = { object: "block", id: "cccccccc-cccc-cccc-cccc-ccccccccccc9", type: "paragraph", parent, has_children: false, paragraph: { rich_text: [plain("Fine")], color: "default" } };
+    globalThis.fetch = async (url) => {
+      const path = new URL(String(url)).pathname.replace(/^\/v1/, "");
+      if (path === `/pages/${pageId}`) {
+        return jsonResponse({
+          id: pageId,
+          object: "page",
+          last_edited_time: "2026-12-10T00:00:00.000Z",
+          url: "https://notion.so/bad",
+          // The second item has no type, so it is kept as plain text.
+          properties: { title: { type: "title", title: [plain("Half "), { plain_text: "bad" }] } },
+        });
+      }
+      if (path.startsWith(`/blocks/${pageId}/children`)) {
+        return jsonResponse({
+          results: [good, { type: "paragraph" }, { object: "block", id: badId, type: "paragraph", parent, has_children: true, paragraph: { rich_text: "oops" } }],
+          has_more: false,
+        });
+      }
+      throw new Error(`unexpected ${path}`);
+    };
+    const page = await getPage(token, pageId);
+    assert.equal(page.title, "Half bad");
+    assert.deepEqual(page.titleRich[1], { type: "text", plain_text: "bad", text: { content: "bad", link: null }, href: null });
+    assert.deepEqual(page.blocks, [good, { id: badId, type: "unsupported", has_children: false, parent }]);
+  });
+});
+
+test("editPage counts an insert as saved when Notion's reply has an ID, and keeps the old block when it has none", async () => {
+  await withEnv(async () => {
+    const token = "ntn_test_insert_reply";
+    const pageId = "dddddddd-dddd-dddd-dddd-ddddddddddd9";
+    const oldBlockId = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee9";
+    const newBlockId = "ffffffff-ffff-ffff-ffff-fffffffffff9";
+    let reply;
+    const deleted = [];
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname.replace(/^\/v1/, "");
+      if (path === `/blocks/${pageId}/children` && init?.method === "PATCH") return jsonResponse({ results: [reply] });
+      if (path === `/blocks/${oldBlockId}` && init?.method === "DELETE") {
+        deleted.push(oldBlockId);
+        return jsonResponse({});
+      }
+      throw new Error(`unexpected ${init?.method} ${path}`);
+    };
+    const insert = { op: "insert", parentId: pageId, atStart: true, type: "paragraph", richText: [], removeId: oldBlockId };
+
+    reply = { id: newBlockId, type: "paragraph", paragraph: { rich_text: 5 } };
+    assert.deepEqual(await editPage(token, pageId, insert), { block: { id: newBlockId, type: "paragraph" } });
+    assert.deepEqual(deleted, [oldBlockId]);
+
+    reply = { type: "paragraph" };
+    await assert.rejects(() => editPage(token, pageId, insert), /did not say its ID/);
+    assert.deepEqual(deleted, [oldBlockId]);
+  });
+});

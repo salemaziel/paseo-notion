@@ -9,7 +9,7 @@ import {
   type RichItem,
   richTextRequest,
 } from "../shared/edit";
-import type { BlockChange, BlockIcon, NotionPage } from "../shared/notion";
+import { blockData, type BlockChange, type BlockIcon, type NotionIcon, type NotionPage } from "../shared/notion";
 import type { Block } from "./Blocks";
 import { type Session, sessionsChanged, type Unsaved } from "./session";
 
@@ -48,7 +48,7 @@ export interface EditorHost {
   epoch: number;
   getPage(): NotionPage | undefined;
   setPage(change: (data: NotionPage) => NotionPage): NotionPage | undefined;
-  edit(input: { space: string | null; pageId: string; change: BlockChange }): Promise<{ block: unknown; removeFailed?: string }>;
+  edit(input: { space: string | null; pageId: string; change: BlockChange }): Promise<{ block: Block | null; removeFailed?: string }>;
   onError(message: string): void;
   messages: {
     saveFailed(message: string): string;
@@ -87,14 +87,14 @@ const localId = () => `local-${++serial}`;
 const ID_FIELDS = ["blockId", "parentId", "afterId", "removeId"];
 const parentOf = (block: Block): string | undefined => block.parent?.page_id ?? block.parent?.block_id;
 /** A callout icon in Notion's request form, or undefined for icons Notion hosts, whose URLs expire. */
-const iconRequest = (icon: Block[string]): BlockIcon | undefined => {
+const iconRequest = (icon: NotionIcon | null | undefined): BlockIcon | undefined => {
   switch (icon?.type) {
     case "emoji":
-      return { type: "emoji", emoji: icon.emoji };
+      return icon.emoji ? { type: "emoji", emoji: icon.emoji } : undefined;
     case "external":
-      return { type: "external", external: { url: icon.external.url } };
+      return icon.external?.url ? { type: "external", external: { url: icon.external.url } } : undefined;
     case "custom_emoji":
-      return { type: "custom_emoji", custom_emoji: { id: icon.custom_emoji.id } };
+      return icon.custom_emoji?.id ? { type: "custom_emoji", custom_emoji: { id: icon.custom_emoji.id } } : undefined;
     default:
       return undefined;
   }
@@ -111,7 +111,7 @@ export function createEditor(host: EditorHost): BlockEditor {
   const setPage = (change: (data: NotionPage) => NotionPage) => {
     session.data = host.setPage(change);
   };
-  const setBlocks = (change: (blocks: Block[]) => Block[]) => setPage((data) => ({ ...data, blocks: change(data.blocks as Block[]) }));
+  const setBlocks = (change: (blocks: Block[]) => Block[]) => setPage((data) => ({ ...data, blocks: change(data.blocks) }));
   // Keeps the children loaded now; `block` can be an older render's copy.
   const replace = (block: Block) =>
     setBlocks((blocks) =>
@@ -149,7 +149,7 @@ export function createEditor(host: EditorHost): BlockEditor {
         ) as BlockChange;
         return edit({ space, pageId, change: sent }).then(
           ({ block, removeFailed }) => {
-            done?.(block as Block | null);
+            done?.(block);
             if (removeFailed && sent.op === "insert" && sent.removeId) {
               onError(messages.saveFailed(removeFailed));
               keep({ op: "leftover", notionId: sent.removeId }, generation);
@@ -170,7 +170,7 @@ export function createEditor(host: EditorHost): BlockEditor {
   // Sends a block the page already shows. With `remove`, the new block stands in for the one Notion has
   // under the same ID: Notion cannot move a block or change its type, so both remake it.
   const create = (block: Block, to: Place, remove = false) => {
-    const value = block[block.type] ?? {};
+    const value = blockData(block);
     const props = {
       color: value.color,
       checked: value.checked,
@@ -204,7 +204,7 @@ export function createEditor(host: EditorHost): BlockEditor {
     const entries = session.unsaved;
     session.unsaved = [];
     sessionsChanged();
-    const blocks = (page()?.blocks ?? []) as Block[];
+    const blocks = page()?.blocks ?? [];
     const find = (blockId: string) => {
       const at = locate(blocks, blockId);
       return at ? at.list[at.index] : undefined;
@@ -240,7 +240,7 @@ export function createEditor(host: EditorHost): BlockEditor {
         sent.add(change.op + block.id);
         send(
           change.op === "text"
-            ? { op: "text", blockId: block.id, type: block.type as EditableType, richText: richTextRequest(block[block.type]?.rich_text ?? []) }
+            ? { op: "text", blockId: block.id, type: block.type as EditableType, richText: richTextRequest(blockData(block).rich_text ?? []) }
             : { op: "check", blockId: block.id, checked: !!block.to_do?.checked },
           done,
         );
@@ -248,7 +248,7 @@ export function createEditor(host: EditorHost): BlockEditor {
         const current = page();
         if (!current || sent.has("title")) continue;
         sent.add("title");
-        send({ op: "title", title: current.title, richText: richTextRequest(current.titleRich as RichItem[]) }, done);
+        send({ op: "title", title: current.title, richText: richTextRequest(current.titleRich) }, done);
       } else if (change.op === "delete") {
         // A block deleted before it ever reached Notion needs no request.
         if (unresolved(change.blockId) && !made.has(change.blockId)) continue;
@@ -262,7 +262,7 @@ export function createEditor(host: EditorHost): BlockEditor {
     sessionsChanged();
   };
   const withText = (block: Block, richText: RichItem[], type = block.type): Block => {
-    const value = block[block.type] ?? {};
+    const value = blockData(block);
     // A heading turned into another heading keeps folding its children.
     const folds = type.startsWith("heading_") && block.type.startsWith("heading_") && value.is_toggleable;
     return {
@@ -298,7 +298,7 @@ export function createEditor(host: EditorHost): BlockEditor {
       return true;
     },
     act(stale, action, richText) {
-      const blocks = (page()?.blocks ?? []) as Block[];
+      const blocks = page()?.blocks ?? [];
       const at = locate(blocks, stale.id);
       if (!at) return false;
       const block = at.list[at.index];
@@ -362,7 +362,7 @@ export function createEditor(host: EditorHost): BlockEditor {
     start: setEditing,
     stop: (blockId) => setEditing((current) => (current === blockId ? null : current)),
     save(block, richText) {
-      const value = block[block.type];
+      const value = blockData(block);
       replace({ ...block, [block.type]: { ...value, rich_text: richText } });
       send({
         op: "text",

@@ -9,7 +9,7 @@ import { z } from "zod";
 import type { RichItem } from "../shared/edit";
 import type { NotionNode, NotionPage } from "../shared/notion";
 import { ancestry } from "../shared/tree";
-import { type Block, NotionBlocks } from "./Blocks";
+import { NotionBlocks } from "./Blocks";
 import { InlineInput } from "./InlineInput";
 import { databaseKey, resolveTarget, useNotionIndex, useNotionPage, useRefreshIndex } from "./data";
 import { DatabaseView } from "./Database";
@@ -232,7 +232,7 @@ function PageView({
     return (
       <View>
         {page.data.properties.length ? <Properties colors={colors} properties={page.data.properties} /> : null}
-        <NotionBlocks blocks={page.data.blocks as Block[]} theme={theme} compact={compact} open={open} node={lookup} editor={editor} />
+        <NotionBlocks blocks={page.data.blocks} theme={theme} compact={compact} open={open} node={lookup} editor={editor} />
       </View>
     );
   })();
@@ -250,7 +250,7 @@ function PageView({
           node={node}
           title={page.data?.title ?? node?.title ?? ""}
           emoji={page.data?.icon ?? node?.icon}
-          titleRich={page.data?.titleRich as RichItem[] | undefined}
+          titleRich={page.data?.titleRich}
           onRename={page.data ? editor.rename : undefined}
         />
         {body}

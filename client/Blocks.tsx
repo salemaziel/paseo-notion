@@ -5,7 +5,7 @@ import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui
 import { createContext, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
 import { Image, Pressable, type StyleProp, Text, type TextStyle, View, type ViewStyle } from "react-native";
 import { LIST_TYPES, plainText, type RichItem } from "../shared/edit";
-import type { NotionNode } from "../shared/notion";
+import { blockData, type NotionBlock, type NotionMedia, type NotionNode } from "../shared/notion";
 import { readingSettings } from "../shared/settings";
 import { listMarker, notionIdFromUrl } from "../shared/tree";
 import type { BlockEditor } from "./editor";
@@ -15,13 +15,7 @@ import { messages } from "./messages";
 import { Checkbox, HoverPressable, NodeIcon } from "./parts";
 import { hasTextSelection } from "./web";
 
-// Notion block JSON, read field by field below.
-export type Block = {
-  id: string;
-  type: string;
-  has_children?: boolean;
-  children?: Block[];
-} & Record<string, any>;
+export type Block = NotionBlock;
 
 export interface RenderContext {
   theme: PluginTheme;
@@ -124,7 +118,7 @@ function BlockList({ blocks, depth = 0 }: { blocks: readonly Block[]; depth?: nu
   );
 }
 
-function fileUrl(value: any): string | undefined {
+function fileUrl(value: NotionMedia | undefined): string | undefined {
   return value?.type === "external" ? value.external?.url : value?.file?.url;
 }
 
@@ -143,7 +137,7 @@ function BlockView({ block, number, depth, run }: { block: Block; number: number
   const { t } = useTranslation(messages);
   const { styles, theme } = ctx;
   const c = theme.colors;
-  const value = block[block.type] ?? {};
+  const value = blockData(block);
 
   switch (block.type) {
     case "paragraph": {
@@ -403,7 +397,7 @@ function RichText({ text, style, onPress }: { text: RichItem[] | undefined; styl
 /** A block's text; pressing it opens the text in an input, and links inside still open. */
 function BlockText({ block, style }: { block: Block; style: StyleProp<TextStyle> }) {
   const { editor, theme } = useRender();
-  const items: RichItem[] | undefined = block[block.type]?.rich_text;
+  const items = blockData(block).rich_text;
   if (!editor || editor.editing !== block.id) {
     return <RichText text={items} style={style} onPress={editor ? () => hasTextSelection() || editor.start(block.id) : undefined} />;
   }
@@ -411,7 +405,7 @@ function BlockText({ block, style }: { block: Block; style: StyleProp<TextStyle>
     <InlineInput
       // Opens again on the block when it changes type or moves.
       key={`${block.type}:${editor.epoch}`}
-      initial={(items ?? []) as RichItem[]}
+      initial={items ?? []}
       style={style}
       colors={theme.colors}
       onSave={(richText) => editor.save(block, richText)}
@@ -505,15 +499,7 @@ function CodeBlock({ block }: { block: Block }) {
   const toast = useToast();
   const { t } = useTranslation(messages);
   const c = theme.colors;
-  const {
-    language,
-    caption,
-    rich_text: items = [],
-  } = block.code as {
-    language: string;
-    caption?: RichItem[];
-    rich_text?: RichItem[];
-  };
+  const { language, caption, rich_text: items = [] } = block.code ?? {};
   const code = plainText(items);
   const text = {
     fontFamily: MONO,
@@ -759,7 +745,7 @@ function TableBlock({ block }: { block: Block }) {
       <View style={{ borderWidth: 1, borderColor: c.border }}>
         {rows.map((row, r) => (
           <View key={row.id} style={{ flexDirection: "row" }}>
-            {(row.table_row?.cells ?? []).map((cell: RichItem[], i: number, cells: unknown[]) => {
+            {(row.table_row?.cells ?? []).map((cell, i, cells) => {
               const header = (columnHeader && r === 0) || (rowHeader && i === 0);
               return (
                 <View

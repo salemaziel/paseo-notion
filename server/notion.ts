@@ -2,13 +2,114 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { BlockChange, DatabaseCell, NotionDatabase, NotionNode, NotionPage, PropertyValue } from "../shared/notion";
-import { plainText } from "../shared/edit";
+import {
+  type BlockChange,
+  type DatabaseCell,
+  type NotionBlock,
+  notionBlockSchema,
+  notionParentSchema,
+  type NotionDatabase,
+  type NotionIcon,
+  type NotionNode,
+  type NotionPage,
+  type NotionParent,
+  type PropertyValue,
+  richItemSchema,
+} from "../shared/notion";
+import { plainText, type RichItem } from "../shared/edit";
 import { linkParents } from "../shared/tree";
 import { forgetBuckets, pause, take } from "./limit";
 
-// Notion API objects are large and loosely typed; this module reads only the fields it names.
-type Json = any;
+interface NotionErrorBody {
+  message?: string;
+}
+
+interface NotionUserResponse {
+  name?: string | null;
+  bot?: { workspace_name?: string | null };
+}
+
+interface NotionListResponse<T> {
+  results: T[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+interface NotionDateValue {
+  start: string;
+  end?: string | null;
+}
+
+interface NotionSelectOption {
+  name: string;
+  color: string;
+}
+
+interface NotionFormulaValue {
+  type: string;
+  string?: string | null;
+  number?: number | null;
+  boolean?: boolean | null;
+  date?: NotionDateValue | null;
+}
+
+interface NotionRollupValue {
+  type: string;
+  number?: number | null;
+  date?: NotionDateValue | null;
+  array?: unknown[];
+}
+
+interface NotionProperty {
+  type: string;
+  title?: RichItem[];
+  rich_text?: RichItem[];
+  number?: number | null;
+  select?: NotionSelectOption | null;
+  status?: NotionSelectOption | null;
+  multi_select?: NotionSelectOption[];
+  date?: NotionDateValue | null;
+  url?: string | null;
+  email?: string | null;
+  phone_number?: string | null;
+  people?: Array<{ name?: string | null }>;
+  files?: Array<{ name: string }>;
+  created_time?: string;
+  last_edited_time?: string;
+  created_by?: { name?: string | null } | null;
+  last_edited_by?: { name?: string | null } | null;
+  formula?: NotionFormulaValue;
+  rollup?: NotionRollupValue;
+  unique_id?: { number: number | null; prefix?: string | null };
+  checkbox?: boolean;
+  relation?: unknown[];
+}
+
+interface NotionPageResponse {
+  object: "page";
+  id: string;
+  url: string;
+  last_edited_time: string;
+  in_trash?: boolean;
+  icon?: NotionIcon | null;
+  parent?: NotionParent;
+  properties?: Record<string, NotionProperty>;
+}
+
+interface NotionDataSourceResponse {
+  object: "data_source";
+  id: string;
+  url: string;
+  last_edited_time: string;
+  in_trash?: boolean;
+  icon?: NotionIcon | null;
+  title?: RichItem[];
+  parent?: NotionParent;
+  database_parent?: NotionParent;
+  properties?: Record<string, { type: string }>;
+}
+
+type NotionSearchItem = NotionPageResponse | NotionDataSourceResponse;
 
 const API = "https://api.notion.com/v1";
 const VERSION = "2026-03-11";
@@ -34,13 +135,13 @@ interface RequestOptions {
   once?: boolean;
 }
 
-async function notion(
+async function notion<T = unknown>(
   token: string,
   path: string,
   body?: unknown,
   method = body === undefined ? "GET" : "POST",
   { background = false, once = false }: RequestOptions = {},
-): Promise<Json> {
+): Promise<T> {
   const key = hashToken(token);
   for (let attempt = 0, failures = 0; ; attempt++) {
     await take(key, background);
@@ -82,33 +183,35 @@ async function notion(
       await sleep(backoff(failures));
       continue;
     }
-    let json: Json = {};
+    let json: unknown = {};
     try {
       json = text ? JSON.parse(text) : {};
     } catch {
       // A non-JSON error page; the status line below still says what happened.
     }
     if (!response.ok) {
-      throw Object.assign(new Error(`Notion API ${response.status}: ${json.message ?? response.statusText}`), {
+      const errorMessage = (json as NotionErrorBody | null)?.message;
+      throw Object.assign(new Error(`Notion API ${response.status}: ${errorMessage ?? response.statusText}`), {
         status: response.status,
       });
     }
-    return json;
+    return json as T;
   }
 }
 
 /** Half a second, then one, then two, each with up to a quarter second of jitter. */
 const backoff = (failures: number) => 500 * 2 ** (failures - 1) + Math.random() * 250;
 
-function titleRichOf(item: Json): Json[] {
+function titleRichOf(item: NotionSearchItem): RichItem[] {
   if (item.object !== "page") return item.title ?? [];
-  const title = Object.values(item.properties ?? {}).find((property: Json) => property.type === "title") as Json;
+  const title = Object.values(item.properties ?? {}).find((property) => property.type === "title");
   return title?.title ?? [];
 }
 
-const titleOf = (item: Json) => plainText(titleRichOf(item));
+const titleOf = (item: NotionSearchItem) => plainText(titleRichOf(item));
 
-const emojiOf = (item: Json): string | null => (item.icon?.type === "emoji" ? item.icon.emoji : null);
+const emojiOf = (item: { icon?: NotionIcon | null }): string | null =>
+  item.icon?.type === "emoji" ? (item.icon.emoji ?? null) : null;
 
 // ---------------------------------------------------------------------------
 // Page tree
@@ -147,7 +250,7 @@ export const hashToken = (token: string) => createHash("sha256").update(token).d
 
 /** Validates a token against Notion's `/users/me` and caches its workspace name. */
 export async function verifyToken(token: string) {
-  const me = await notion(token, "/users/me");
+  const me = await notion<NotionUserResponse>(token, "/users/me");
   const id = hashToken(token);
   const name = me.bot?.workspace_name || me.name || null;
   names.set(id, { name, at: Date.now() });
@@ -171,7 +274,7 @@ export async function describeWorkspace(token: string): Promise<{ id: string; na
   if (Date.now() - cached.at >= NAME_CACHE_MS) {
     let refresh = refreshingNames.get(id);
     if (!refresh) {
-      refresh = notion(token, "/users/me", undefined, "GET", { once: true })
+      refresh = notion<NotionUserResponse>(token, "/users/me", undefined, "GET", { once: true })
         .then((me) => {
           // A token removed meanwhile does not get its entry back.
           if (names.has(id)) names.set(id, { name: me.bot?.workspace_name || me.name || null, at: Date.now() });
@@ -236,27 +339,33 @@ async function buildIndex(
   const stopIfCancelled = () => {
     if (cancelled()) throw new Error("Building the Notion tree was cancelled because its token was removed");
   };
-  const results: Json[] = [];
+  const results: NotionSearchItem[] = [];
   let cursor: string | undefined;
   do {
-    const page = await notion(token, "/search", { page_size: 100, start_cursor: cursor }, "POST", { background: true });
+    const page = await notion<NotionListResponse<NotionSearchItem>>(
+      token,
+      "/search",
+      { page_size: 100, start_cursor: cursor },
+      "POST",
+      { background: true },
+    );
     stopIfCancelled();
     results.push(...page.results);
-    cursor = page.has_more ? page.next_cursor : undefined;
+    cursor = page.has_more ? (page.next_cursor ?? undefined) : undefined;
   } while (cursor);
 
   const blockParents = { ...knownBlockParents };
   const resolving = new Map<string, Promise<string | null>>();
-  const parentOf = (parent: Json): string | null | Promise<string | null> => {
+  const parentOf = (parent: NotionParent | undefined): string | null | Promise<string | null> => {
     switch (parent?.type) {
       case "page_id":
-        return parent.page_id;
+        return parent.page_id ?? null;
       case "data_source_id":
-        return parent.data_source_id;
+        return parent.data_source_id ?? null;
       case "database_id":
-        return parent.database_id;
+        return parent.database_id ?? null;
       case "block_id":
-        return blockParent(parent.block_id);
+        return parent.block_id ? blockParent(parent.block_id) : null;
       default:
         return null;
     }
@@ -268,7 +377,7 @@ async function buildIndex(
       pending = Promise.resolve()
         .then(() => {
           stopIfCancelled();
-          return notion(token, `/blocks/${id}`, undefined, "GET", { background: true });
+          return notion<{ parent?: NotionParent }>(token, `/blocks/${id}`, undefined, "GET", { background: true });
         })
         .then((block) => parentOf(block.parent))
         .then((parent) => (blockParents[id] = parent))
@@ -430,16 +539,58 @@ async function eachLimited<T>(items: T[], limit: number, work: (item: T) => Prom
   if (failure) throw (failure as { error: unknown }).error;
 }
 
+const idOf = (raw: unknown): string | undefined => {
+  const id = (raw as { id?: unknown } | null)?.id;
+  return typeof id === "string" && id ? id : undefined;
+};
+
+/**
+ * A block as the page shows it. One that does not match the schema shows as an unsupported block under its
+ * own ID, so the rest of the page still loads and the block can still be moved or deleted. A block with no
+ * ID cannot be shown or edited, so it is left out.
+ */
+function readBlock(raw: unknown): NotionBlock | null {
+  const checked = notionBlockSchema.safeParse(raw);
+  if (checked.success) return checked.data;
+  const id = idOf(raw);
+  if (!id) return null;
+  const parent = notionParentSchema.safeParse((raw as { parent?: unknown }).parent);
+  return { id, type: "unsupported", has_children: false, ...(parent.success ? { parent: parent.data } : {}) };
+}
+
+/**
+ * The block an edit saved. The editor needs only its ID, so a reply that does not match the schema still
+ * counts as saved; only a reply with no ID fails.
+ */
+function savedBlock(raw: unknown, type: string): NotionBlock {
+  const checked = notionBlockSchema.safeParse(raw);
+  if (checked.success) return checked.data;
+  const id = idOf(raw);
+  if (!id) throw new Error("Notion saved the block but did not say its ID");
+  return { id, type };
+}
+
+/** A title item; one that does not match the schema keeps its text as plain text. */
+function readTitleItem(raw: unknown): RichItem | null {
+  const checked = richItemSchema.safeParse(raw);
+  if (checked.success) return checked.data;
+  const text = (raw as { plain_text?: unknown } | null)?.plain_text;
+  return typeof text === "string" ? { type: "text", plain_text: text, text: { content: text, link: null }, href: null } : null;
+}
+
 /** One block's direct children; Notion lists them 100 at a time. */
-async function listChildren(token: string, id: string, control: LoadControl): Promise<Json[]> {
-  const blocks: Json[] = [];
+async function listChildren(token: string, id: string, control: LoadControl): Promise<NotionBlock[]> {
+  const blocks: NotionBlock[] = [];
   let cursor: string | undefined;
   do {
     if (control.stopped) throw new Error("Loading the page stopped");
     const query = cursor ? `?page_size=100&start_cursor=${cursor}` : "?page_size=100";
-    const page = await notion(token, `/blocks/${id}/children${query}`);
-    blocks.push(...page.results);
-    cursor = page.has_more ? page.next_cursor : undefined;
+    const page = await notion<NotionListResponse<unknown>>(token, `/blocks/${id}/children${query}`);
+    for (const item of page.results) {
+      const block = readBlock(item);
+      if (block) blocks.push(block);
+    }
+    cursor = page.has_more ? (page.next_cursor ?? undefined) : undefined;
   } while (cursor);
   return blocks;
 }
@@ -448,13 +599,13 @@ async function listChildren(token: string, id: string, control: LoadControl): Pr
  * A page's whole block tree, one level at a time with a few requests in flight. Notion has no call
  * that returns a tree. A nested block deleted while the page loads counts as having no children.
  */
-async function children(token: string, pageId: string, control: LoadControl): Promise<Json[]> {
+async function children(token: string, pageId: string, control: LoadControl): Promise<NotionBlock[]> {
   const top = await listChildren(token, pageId, control);
-  const opens = (block: Json) => block.has_children && block.type !== "child_page" && block.type !== "child_database";
-  let level: Json[] = top.filter(opens);
+  const opens = (block: NotionBlock) => Boolean(block.has_children && block.type !== "child_page" && block.type !== "child_database");
+  let level: NotionBlock[] = top.filter(opens);
   try {
     while (level.length) {
-      const next: Json[] = [];
+      const next: NotionBlock[] = [];
       await eachLimited(level, PAGE_LOAD_CONCURRENCY, async (block) => {
         try {
           block.children = await listChildren(token, block.id, control);
@@ -475,52 +626,70 @@ async function children(token: string, pageId: string, control: LoadControl): Pr
 
 const formatDate = (value: string) => (value.length > 10 ? value.slice(0, 16).replace("T", " ") : value);
 
-function propertyText(property: Json): string {
-  const value = property[property.type];
+function propertyText(property: NotionProperty): string {
   switch (property.type) {
     case "rich_text":
-      return plainText(value);
+      return plainText(property.rich_text);
     case "number":
-      return value == null ? "" : String(value);
+      return property.number == null ? "" : String(property.number);
     case "select":
+      return property.select?.name ?? "";
     case "status":
-      return value?.name ?? "";
+      return property.status?.name ?? "";
     case "multi_select":
-      return value.map((option: Json) => option.name).join(", ");
+      return (property.multi_select ?? []).map((option) => option.name).join(", ");
     case "date":
-      return value ? formatDate(value.start) + (value.end ? ` → ${formatDate(value.end)}` : "") : "";
+      return property.date ? formatDate(property.date.start) + (property.date.end ? ` → ${formatDate(property.date.end)}` : "") : "";
     case "url":
+      return property.url ?? "";
     case "email":
+      return property.email ?? "";
     case "phone_number":
-      return value ?? "";
+      return property.phone_number ?? "";
     case "people":
-      return value.map((person: Json) => person.name).filter(Boolean).join(", ");
+      return (property.people ?? []).map((person) => person.name).filter(Boolean).join(", ");
     case "files":
-      return value.map((file: Json) => file.name).join(", ");
+      return (property.files ?? []).map((file) => file.name).join(", ");
     case "created_time":
+      return property.created_time ? formatDate(property.created_time) : "";
     case "last_edited_time":
-      return formatDate(value);
+      return property.last_edited_time ? formatDate(property.last_edited_time) : "";
     case "created_by":
+      return property.created_by?.name ?? "";
     case "last_edited_by":
-      return value?.name ?? "";
-    case "formula":
-      return value.type === "date" ? (value.date ? formatDate(value.date.start) : "") : String(value[value.type] ?? "");
-    case "rollup":
+      return property.last_edited_by?.name ?? "";
+    case "formula": {
+      const value = property.formula;
+      if (!value) return "";
       if (value.type === "date") return value.date ? formatDate(value.date.start) : "";
-      return String(value[value.type] ?? "");
+      if (value.type === "string") return value.string ?? "";
+      if (value.type === "number") return value.number == null ? "" : String(value.number);
+      if (value.type === "boolean") return value.boolean == null ? "" : String(value.boolean);
+      return "";
+    }
+    case "rollup": {
+      const value = property.rollup;
+      if (!value) return "";
+      if (value.type === "date") return value.date ? formatDate(value.date.start) : "";
+      if (value.type === "number") return value.number == null ? "" : String(value.number);
+      return "";
+    }
     case "unique_id":
-      return value.number == null ? "" : `${value.prefix ? `${value.prefix}-` : ""}${value.number}`;
+      return property.unique_id?.number == null
+        ? ""
+        : `${property.unique_id.prefix ? `${property.unique_id.prefix}-` : ""}${property.unique_id.number}`;
     default:
       return "";
   }
 }
 
 /** A property's value; checkboxes and counts stay data so the client words them in the app language. */
-function propertyValue(property: Json): PropertyValue {
-  const value = property[property.type];
-  if (property.type === "checkbox") return { text: "", checked: !!value };
-  if (property.type === "relation") return value.length ? { text: "", links: value.length } : { text: "" };
-  if (property.type === "rollup" && value.type === "array") return value.array.length ? { text: "", items: value.array.length } : { text: "" };
+function propertyValue(property: NotionProperty): PropertyValue {
+  if (property.type === "checkbox") return { text: "", checked: !!property.checkbox };
+  if (property.type === "relation") return property.relation?.length ? { text: "", links: property.relation.length } : { text: "" };
+  if (property.type === "rollup" && property.rollup?.type === "array") {
+    return property.rollup.array?.length ? { text: "", items: property.rollup.array.length } : { text: "" };
+  }
   return { text: propertyText(property) };
 }
 
@@ -579,20 +748,21 @@ export async function getPage(token: string, id: string): Promise<NotionPage | {
 }
 
 async function loadPage(token: string, id: string, control: LoadControl): Promise<NotionPage> {
-  const page = await notion(token, `/pages/${id}`);
+  const page = await notion<NotionPageResponse>(token, `/pages/${id}`);
   const cached = pages.get(page.id);
   if (cached && cached.lastEdited === page.last_edited_time && Date.now() - cached.at < PAGE_CACHE_MS) {
     return cached.value;
   }
   const blocks = await children(token, page.id, control);
+  const titleRich = titleRichOf(page).flatMap((item) => readTitleItem(item) ?? []);
   const value: NotionPage = {
     id: page.id,
-    title: titleOf(page),
-    titleRich: titleRichOf(page),
+    title: plainText(titleRich),
+    titleRich,
     icon: emojiOf(page),
     url: page.url,
     properties: Object.entries(page.properties ?? {})
-      .filter(([, property]: [string, Json]) => property.type !== "title")
+      .filter(([, property]) => property.type !== "title")
       .map(([name, property]) => ({ name, ...propertyValue(property) }))
       .filter((property) => property.text !== "" || property.checked !== undefined || property.links || property.items),
     blocks,
@@ -603,18 +773,20 @@ async function loadPage(token: string, id: string, control: LoadControl): Promis
   return value;
 }
 
-function cellOf(property: Json): DatabaseCell {
-  const value = property?.[property.type];
-  switch (property?.type) {
-    case undefined:
-      return { text: "" };
+function cellOf(property: NotionProperty | undefined): DatabaseCell {
+  if (!property) return { text: "" };
+  switch (property.type) {
     case "title":
-      return { text: plainText(value) };
+      return { text: plainText(property.title) };
     case "select":
+      return { text: property.select?.name ?? "", chips: property.select ? [{ name: property.select.name, color: property.select.color }] : [] };
     case "status":
-      return { text: value?.name ?? "", chips: value ? [{ name: value.name, color: value.color }] : [] };
+      return { text: property.status?.name ?? "", chips: property.status ? [{ name: property.status.name, color: property.status.color }] : [] };
     case "multi_select":
-      return { text: propertyText(property), chips: value.map((option: Json) => ({ name: option.name, color: option.color })) };
+      return {
+        text: propertyText(property),
+        chips: (property.multi_select ?? []).map((option) => ({ name: option.name, color: option.color })),
+      };
     default:
       return propertyValue(property);
   }
@@ -623,19 +795,19 @@ function cellOf(property: Json): DatabaseCell {
 /** One page of a database's rows as a table. The public API has no views, so columns follow the schema. */
 export async function getDatabase(token: string, id: string, cursor: string | null): Promise<NotionDatabase> {
   const [source, result] = await Promise.all([
-    notion(token, `/data_sources/${id}`),
-    notion(token, `/data_sources/${id}/query`, {
+    notion<NotionDataSourceResponse>(token, `/data_sources/${id}`),
+    notion<NotionListResponse<NotionPageResponse>>(token, `/data_sources/${id}/query`, {
       page_size: 50,
       start_cursor: cursor ?? undefined,
       sorts: [{ timestamp: "last_edited_time", direction: "descending" }],
     }),
   ]);
   const columns = Object.entries(source.properties ?? {})
-    .map(([name, property]: [string, Json]) => ({ name, type: property.type as string }))
+    .map(([name, property]) => ({ name, type: property.type }))
     .sort((a, b) => Number(b.type === "title") - Number(a.type === "title"));
   return {
     columns,
-    rows: result.results.map((page: Json) => ({
+    rows: result.results.map((page) => ({
       id: page.id,
       icon: emojiOf(page),
       cells: columns.map((column) => cellOf(page.properties?.[column.name])),
@@ -649,13 +821,17 @@ export async function editPage(
   token: string,
   pageId: string,
   change: BlockChange,
-): Promise<{ block: Json | null; removeFailed?: string }> {
+): Promise<{ block: NotionBlock | null; removeFailed?: string }> {
   pages.delete(pageId);
   switch (change.op) {
     case "text":
-      return { block: await notion(token, `/blocks/${change.blockId}`, { [change.type]: { rich_text: change.richText } }, "PATCH") };
+      return {
+        block: savedBlock(await notion(token, `/blocks/${change.blockId}`, { [change.type]: { rich_text: change.richText } }, "PATCH"), change.type),
+      };
     case "check":
-      return { block: await notion(token, `/blocks/${change.blockId}`, { to_do: { checked: change.checked } }, "PATCH") };
+      return {
+        block: savedBlock(await notion(token, `/blocks/${change.blockId}`, { to_do: { checked: change.checked } }, "PATCH"), "to_do"),
+      };
     case "insert": {
       const { type, props = {} } = change;
       const value =
@@ -673,23 +849,26 @@ export async function editPage(
         : change.atStart
           ? { type: "start" }
           : undefined;
-      const created = await notion(
+      const created = await notion<NotionListResponse<unknown>>(
         token,
         `/blocks/${change.parentId}/children`,
         { children: [{ object: "block", type, [type]: value }], position },
         "PATCH",
         { once: true },
       );
+      // Fails only when Notion's reply has no ID. The old block is then kept, since nothing can say which block
+      // replaced it.
+      const block = savedBlock(created.results?.[0], type);
       // Created first, so a failed delete leaves the old block instead of losing the text. The new block is
       // still reported, so a retry deletes only the old one instead of making the block again.
       if (change.removeId) {
         try {
           await notion(token, `/blocks/${change.removeId}`, undefined, "DELETE");
         } catch (error) {
-          return { block: created.results[0], removeFailed: (error as Error).message };
+          return { block, removeFailed: (error as Error).message };
         }
       }
-      return { block: created.results[0] };
+      return { block };
     }
     case "delete":
       await notion(token, `/blocks/${change.blockId}`, undefined, "DELETE");
