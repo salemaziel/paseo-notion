@@ -7,6 +7,7 @@ import {
   type DatabaseCell,
   type NotionBlock,
   notionBlockSchema,
+  notionParentSchema,
   type NotionDatabase,
   type NotionIcon,
   type NotionNode,
@@ -538,6 +539,45 @@ async function eachLimited<T>(items: T[], limit: number, work: (item: T) => Prom
   if (failure) throw (failure as { error: unknown }).error;
 }
 
+const idOf = (raw: unknown): string | undefined => {
+  const id = (raw as { id?: unknown } | null)?.id;
+  return typeof id === "string" && id ? id : undefined;
+};
+
+/**
+ * A block as the page shows it. One that does not match the schema shows as an unsupported block under its
+ * own ID, so the rest of the page still loads and the block can still be moved or deleted. A block with no
+ * ID cannot be shown or edited, so it is left out.
+ */
+function readBlock(raw: unknown): NotionBlock | null {
+  const checked = notionBlockSchema.safeParse(raw);
+  if (checked.success) return checked.data;
+  const id = idOf(raw);
+  if (!id) return null;
+  const parent = notionParentSchema.safeParse((raw as { parent?: unknown }).parent);
+  return { id, type: "unsupported", has_children: false, ...(parent.success ? { parent: parent.data } : {}) };
+}
+
+/**
+ * The block an edit saved. The editor needs only its ID, so a reply that does not match the schema still
+ * counts as saved; only a reply with no ID fails.
+ */
+function savedBlock(raw: unknown, type: string): NotionBlock {
+  const checked = notionBlockSchema.safeParse(raw);
+  if (checked.success) return checked.data;
+  const id = idOf(raw);
+  if (!id) throw new Error("Notion saved the block but did not say its ID");
+  return { id, type };
+}
+
+/** A title item; one that does not match the schema keeps its text as plain text. */
+function readTitleItem(raw: unknown): RichItem | null {
+  const checked = richItemSchema.safeParse(raw);
+  if (checked.success) return checked.data;
+  const text = (raw as { plain_text?: unknown } | null)?.plain_text;
+  return typeof text === "string" ? { type: "text", plain_text: text, text: { content: text, link: null }, href: null } : null;
+}
+
 /** One block's direct children; Notion lists them 100 at a time. */
 async function listChildren(token: string, id: string, control: LoadControl): Promise<NotionBlock[]> {
   const blocks: NotionBlock[] = [];
@@ -546,7 +586,10 @@ async function listChildren(token: string, id: string, control: LoadControl): Pr
     if (control.stopped) throw new Error("Loading the page stopped");
     const query = cursor ? `?page_size=100&start_cursor=${cursor}` : "?page_size=100";
     const page = await notion<NotionListResponse<unknown>>(token, `/blocks/${id}/children${query}`);
-    for (const item of page.results) blocks.push(notionBlockSchema.parse(item));
+    for (const item of page.results) {
+      const block = readBlock(item);
+      if (block) blocks.push(block);
+    }
     cursor = page.has_more ? (page.next_cursor ?? undefined) : undefined;
   } while (cursor);
   return blocks;
@@ -711,7 +754,7 @@ async function loadPage(token: string, id: string, control: LoadControl): Promis
     return cached.value;
   }
   const blocks = await children(token, page.id, control);
-  const titleRich = titleRichOf(page).map((item) => richItemSchema.parse(item));
+  const titleRich = titleRichOf(page).flatMap((item) => readTitleItem(item) ?? []);
   const value: NotionPage = {
     id: page.id,
     title: plainText(titleRich),
@@ -783,11 +826,11 @@ export async function editPage(
   switch (change.op) {
     case "text":
       return {
-        block: notionBlockSchema.parse(await notion(token, `/blocks/${change.blockId}`, { [change.type]: { rich_text: change.richText } }, "PATCH")),
+        block: savedBlock(await notion(token, `/blocks/${change.blockId}`, { [change.type]: { rich_text: change.richText } }, "PATCH"), change.type),
       };
     case "check":
       return {
-        block: notionBlockSchema.parse(await notion(token, `/blocks/${change.blockId}`, { to_do: { checked: change.checked } }, "PATCH")),
+        block: savedBlock(await notion(token, `/blocks/${change.blockId}`, { to_do: { checked: change.checked } }, "PATCH"), "to_do"),
       };
     case "insert": {
       const { type, props = {} } = change;
@@ -813,7 +856,9 @@ export async function editPage(
         "PATCH",
         { once: true },
       );
-      const block = notionBlockSchema.parse(created.results[0]);
+      // Fails only when Notion's reply has no ID. The old block is then kept, since nothing can say which block
+      // replaced it.
+      const block = savedBlock(created.results?.[0], type);
       // Created first, so a failed delete leaves the old block instead of losing the text. The new block is
       // still reported, so a retry deletes only the old one instead of making the block again.
       if (change.removeId) {
