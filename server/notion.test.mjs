@@ -438,3 +438,27 @@ test("describeWorkspace does not wait long for a slow refresh", async () => {
     }
   });
 });
+
+test("getPage rejects malformed block payloads at the server boundary", async () => {
+  await withEnv(async () => {
+    const token = "ntn_test_malformed_block";
+    const pageId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa9";
+    globalThis.fetch = async (url) => {
+      const path = new URL(String(url)).pathname.replace(/^\/v1/, "");
+      if (path === `/pages/${pageId}`) {
+        return jsonResponse({
+          id: pageId,
+          object: "page",
+          last_edited_time: "2026-12-10T00:00:00.000Z",
+          url: "https://notion.so/bad",
+          properties: { title: { type: "title", title: [{ type: "text", plain_text: "Bad" }] } },
+        });
+      }
+      if (path.startsWith(`/blocks/${pageId}/children`)) {
+        return jsonResponse({ results: [{ type: "paragraph" }], has_more: false });
+      }
+      throw new Error(`unexpected ${path}`);
+    };
+    await assert.rejects(() => getPage(token, pageId), /Invalid input|expected string/i);
+  });
+});
