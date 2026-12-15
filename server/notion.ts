@@ -133,7 +133,15 @@ const BUILD_WAIT_MS = 20_000;
 /** `error` is set once Notion has refused the token, so a revoked token stops looking healthy. */
 const names = new Map<string, { name: string | null; at: number; error?: string }>();
 /** Name refreshes in flight, one per token. */
-const refreshingNames = new Set<string>();
+const refreshingNames = new Map<string, Promise<void>>();
+/** How long a stale name waits for its refresh before answering with the old name. */
+const NAME_REFRESH_WAIT_MS = 2_000;
+/** How long a request waits for a page or tree before answering that it is still loading. Paseo gives up on a plugin request after 30 seconds. */
+let requestWaitMs = BUILD_WAIT_MS;
+/** Tests shorten the wait so the `loading` answer can be checked without waiting 20 seconds. */
+export function setRequestWaitForTests(ms: number) {
+  requestWaitMs = ms;
+}
 
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex").slice(0, 16);
 
@@ -158,45 +166,56 @@ export async function describeWorkspace(token: string): Promise<{ id: string; na
       return { id, name: null, error: (error as Error).message };
     }
   }
-  // A stale name answers at once and refreshes in the background, so a slow or offline network never
-  // holds up the settings and workspace lists.
-  if (Date.now() - cached.at >= NAME_CACHE_MS && !refreshingNames.has(id)) {
-    refreshingNames.add(id);
-    notion(token, "/users/me", undefined, "GET", { once: true })
-      .then((me) => names.set(id, { name: me.bot?.workspace_name || me.name || null, at: Date.now() }))
-      .catch((error: Error & { status?: number }) => {
-        if (!names.has(id)) return;
-        // Notion refused the token: report it. Anything else keeps the old name and tries again later.
-        if (error.status === 401 || error.status === 403) names.set(id, { ...cached, at: Date.now(), error: error.message });
-        else names.set(id, { ...cached, at: Date.now() - NAME_CACHE_MS + NAME_RETRY_MS });
-      })
-      .finally(() => refreshingNames.delete(id));
+  // A stale name refreshes with one attempt and waits for it only briefly, so a slow or offline network
+  // never holds up the settings and workspace lists; the refresh finishes in the background.
+  if (Date.now() - cached.at >= NAME_CACHE_MS) {
+    let refresh = refreshingNames.get(id);
+    if (!refresh) {
+      refresh = notion(token, "/users/me", undefined, "GET", { once: true })
+        .then((me) => {
+          // A token removed meanwhile does not get its entry back.
+          if (names.has(id)) names.set(id, { name: me.bot?.workspace_name || me.name || null, at: Date.now() });
+        })
+        .catch((error: Error & { status?: number }) => {
+          if (!names.has(id)) return;
+          // Notion refused the token: report it. Anything else keeps the old name and tries again in a minute.
+          if (error.status === 401 || error.status === 403) names.set(id, { ...cached, at: Date.now(), error: error.message });
+          else names.set(id, { ...cached, at: Date.now() - NAME_CACHE_MS + NAME_RETRY_MS });
+        })
+        .finally(() => refreshingNames.delete(id));
+      refreshingNames.set(id, refresh);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([refresh, new Promise((resolve) => (timer = setTimeout(resolve, NAME_REFRESH_WAIT_MS)))]);
+    clearTimeout(timer);
   }
-  return cached.error ? { id, name: cached.name, error: cached.error } : { id, name: cached.name };
+  const latest = names.get(id) ?? cached;
+  return latest.error ? { id, name: latest.name, error: latest.error } : { id, name: latest.name };
 }
 
 /**
  * Writes the tree to a temporary file and renames it into place, so two writers never leave a mixed file.
  * `cancelled` is asked again after each wait; a tree whose token was removed meanwhile never stays on disk.
  */
-async function writeCache(tokenHash: string, index: IndexFile, cancelled: () => boolean = () => false) {
+export async function writeCache(tokenHash: string, index: IndexFile, cancelled: () => boolean = () => false) {
   const dir = cacheDir();
+  const file = cacheFile(tokenHash);
+  // Removes what this write made; the directory goes only if nothing else is in it.
+  const undo = async () => {
+    await rm(file, { force: true }).catch(() => {});
+    await rmdir(dir).catch(() => {});
+  };
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await chmod(dir, 0o700);
-  if (cancelled()) return;
-  const file = cacheFile(tokenHash);
+  if (cancelled()) return undo();
   const temp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
     await writeFile(temp, JSON.stringify(index), { mode: 0o600 });
-    if (cancelled()) return;
-    await rename(temp, file);
+    if (!cancelled()) await rename(temp, file);
   } finally {
     await rm(temp, { force: true }).catch(() => {});
   }
-  if (cancelled()) {
-    await rm(file, { force: true }).catch(() => {});
-    await rmdir(dir).catch(() => {});
-  }
+  if (cancelled()) await undo();
 }
 
 async function loadCache(tokenHash: string): Promise<IndexFile | null> {
@@ -253,8 +272,11 @@ async function buildIndex(
         })
         .then((block) => parentOf(block.parent))
         .then((parent) => (blockParents[id] = parent))
-        // An unreadable block leaves its page at the root for this build only.
-        .catch(() => null);
+        // An unreadable block leaves its page at the root for this build only; a cancelled build stops.
+        .catch((error) => {
+          if (cancelled()) throw error;
+          return null;
+        });
       resolving.set(id, pending);
     }
     return pending;
@@ -312,7 +334,9 @@ export async function forgetOtherWorkspaces(tokens: string[]) {
   const keep = new Set(tokens.map(hashToken));
   for (const tokenHash of indexes.keys()) if (!keep.has(tokenHash)) indexes.delete(tokenHash);
   for (const tokenHash of names.keys()) if (!keep.has(tokenHash)) names.delete(tokenHash);
-  for (const key of pageErrors.keys()) if (!keep.has(key.split(":")[0])) pageErrors.delete(key);
+  for (const key of pageOutcomes.keys()) if (!keep.has(key.split(":")[0])) pageOutcomes.delete(key);
+  // Page loads for removed tokens stop at their next request.
+  for (const [key, control] of pageControls) if (!keep.has(key.split(":")[0])) control.stopped = true;
   for (const [tokenHash, build] of builds) {
     if (!keep.has(tokenHash)) {
       cancelledBuilds.add(build);
@@ -323,7 +347,10 @@ export async function forgetOtherWorkspaces(tokens: string[]) {
   forgetBuckets(keep);
   const dir = cacheDir();
   const files = await readdir(dir).catch(() => [] as string[]);
-  const stale = files.filter((file) => /^index(-[0-9a-f]{16})?\.json$/.test(file) && !keep.has(file.slice(6, 22)));
+  // Temporary files too: a daemon stopped between writing and renaming leaves one with page titles in it.
+  const stale = files.filter(
+    (file) => /^index(-[0-9a-f]{16})?\.json(\.\d+\.[0-9a-z]+\.tmp)?$/.test(file) && !keep.has(file.slice(6, 22)),
+  );
   await Promise.all(stale.map((file) => rm(join(dir, file), { force: true })));
   if (keep.size === 0) await rmdir(dir).catch(() => {});
 }
@@ -349,7 +376,7 @@ export async function getIndex(
     const build = startBuild(token, refresh);
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     const wait = new Promise<null>((resolve) => {
-      waitTimer = setTimeout(() => resolve(null), BUILD_WAIT_MS);
+      waitTimer = setTimeout(() => resolve(null), requestWaitMs);
     });
     const built = await Promise.race([build, wait])
       .catch((error: Error) => {
@@ -371,27 +398,79 @@ const pages = new Map<string, { lastEdited: string; at: number; value: NotionPag
 
 /** Page loads in flight, by token hash and page ID; a long page keeps loading after its request has answered. */
 const pageLoads = new Map<string, Promise<NotionPage>>();
-/** Why a page load that outlived its request failed; the next request for that page reports it once. */
-const pageErrors = new Map<string, Error>();
+/** Lets a page load stop early: its token was removed, or one of its requests failed. */
+interface LoadControl {
+  stopped: boolean;
+}
+const pageControls = new Map<string, LoadControl>();
+/** How a page load that outlived its request ended; the next request for that page gets it once, if it comes soon. */
+const pageOutcomes = new Map<string, ({ value: NotionPage } | { error: Error }) & { at: number }>();
+const PAGE_OUTCOME_MS = 60_000;
+/**
+ * Requests one page load keeps in flight. Notion allows about three a second per token, so a few at a
+ * time keeps the load moving while edits and other pages still get their turn in the rate limiter.
+ */
+const PAGE_LOAD_CONCURRENCY = 3;
 
-/** A page's whole block tree. Notion lists children 100 at a time and has no call that returns a tree. */
-async function children(token: string, id: string): Promise<Json[]> {
+/** Runs `work` on each item, `limit` at a time; stops taking new items once one fails, and throws that failure. */
+async function eachLimited<T>(items: T[], limit: number, work: (item: T) => Promise<void>) {
+  let next = 0;
+  let failure: { error: unknown } | null = null;
+  const worker = async () => {
+    while (!failure && next < items.length) {
+      const item = items[next++];
+      try {
+        await work(item);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failure) throw (failure as { error: unknown }).error;
+}
+
+/** One block's direct children; Notion lists them 100 at a time. */
+async function listChildren(token: string, id: string, control: LoadControl): Promise<Json[]> {
   const blocks: Json[] = [];
   let cursor: string | undefined;
   do {
+    if (control.stopped) throw new Error("Loading the page stopped");
     const query = cursor ? `?page_size=100&start_cursor=${cursor}` : "?page_size=100";
     const page = await notion(token, `/blocks/${id}/children${query}`);
     blocks.push(...page.results);
     cursor = page.has_more ? page.next_cursor : undefined;
   } while (cursor);
-  await Promise.all(
-    blocks
-      .filter((block) => block.has_children && block.type !== "child_page" && block.type !== "child_database")
-      .map(async (block) => {
-        block.children = await children(token, block.id);
-      }),
-  );
   return blocks;
+}
+
+/**
+ * A page's whole block tree, one level at a time with a few requests in flight. Notion has no call
+ * that returns a tree. A nested block deleted while the page loads counts as having no children.
+ */
+async function children(token: string, pageId: string, control: LoadControl): Promise<Json[]> {
+  const top = await listChildren(token, pageId, control);
+  const opens = (block: Json) => block.has_children && block.type !== "child_page" && block.type !== "child_database";
+  let level: Json[] = top.filter(opens);
+  try {
+    while (level.length) {
+      const next: Json[] = [];
+      await eachLimited(level, PAGE_LOAD_CONCURRENCY, async (block) => {
+        try {
+          block.children = await listChildren(token, block.id, control);
+        } catch (error) {
+          if ((error as { status?: number }).status !== 404) throw error;
+          block.children = [];
+        }
+        next.push(...block.children.filter(opens));
+      });
+      level = next;
+    }
+  } catch (error) {
+    control.stopped = true;
+    throw error;
+  }
+  return top;
 }
 
 const formatDate = (value: string) => (value.length > 10 ? value.slice(0, 16).replace("T", " ") : value);
@@ -453,39 +532,52 @@ export async function getPage(token: string, id: string): Promise<NotionPage | {
   const key = `${hashToken(token)}:${id}`;
   let load = pageLoads.get(key);
   if (!load) {
-    const failed = pageErrors.get(key);
-    if (failed) {
-      pageErrors.delete(key);
-      throw failed;
+    const finished = pageOutcomes.get(key);
+    pageOutcomes.delete(key);
+    // A load that finished after its request answered `loading` goes to the next request, if it comes soon;
+    // an old result is not news to someone opening the page much later, so that load starts over.
+    if (finished && Date.now() - finished.at < PAGE_OUTCOME_MS) {
+      if ("error" in finished) throw finished.error;
+      return finished.value;
     }
-    const current = loadPage(token, id).finally(() => {
-      if (pageLoads.get(key) === current) pageLoads.delete(key);
+    const control: LoadControl = { stopped: false };
+    const current = loadPage(token, id, control).finally(() => {
+      if (pageLoads.get(key) === current) {
+        pageLoads.delete(key);
+        pageControls.delete(key);
+      }
     });
-    current.catch((error: Error) => pageErrors.set(key, error));
+    current.then(
+      (value) => pageOutcomes.set(key, { value, at: Date.now() }),
+      (error: Error) => pageOutcomes.set(key, { error, at: Date.now() }),
+    );
     pageLoads.set(key, current);
+    pageControls.set(key, control);
     load = current;
   }
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
   const wait = new Promise<null>((resolve) => {
-    waitTimer = setTimeout(() => resolve(null), BUILD_WAIT_MS);
+    waitTimer = setTimeout(() => resolve(null), requestWaitMs);
   });
   const loaded = await Promise.race([load, wait])
     .catch((error: Error) => {
       // This request reports the failure, so the next one loads the page again.
-      pageErrors.delete(key);
+      pageOutcomes.delete(key);
       throw error;
     })
     .finally(() => clearTimeout(waitTimer));
+  // This request has the page, so the next one loads it again.
+  if (loaded) pageOutcomes.delete(key);
   return loaded ?? { status: "loading" };
 }
 
-async function loadPage(token: string, id: string): Promise<NotionPage> {
+async function loadPage(token: string, id: string, control: LoadControl): Promise<NotionPage> {
   const page = await notion(token, `/pages/${id}`);
   const cached = pages.get(page.id);
   if (cached && cached.lastEdited === page.last_edited_time && Date.now() - cached.at < PAGE_CACHE_MS) {
     return cached.value;
   }
-  const blocks = await children(token, page.id);
+  const blocks = await children(token, page.id, control);
   const value: NotionPage = {
     id: page.id,
     title: titleOf(page),

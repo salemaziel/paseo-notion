@@ -103,19 +103,29 @@ const PAGE_POLL_MS = 2_000;
 
 export function useNotionPage(space: string | null, id: string) {
   const load = useRpc(pageRpc);
+  const client = useQueryClient();
   // A page left with changes not yet saved shows them again instead of reloading over them.
   const kept = pendingSession(space, id);
+  const key = pageKey(space, id);
   return useQuery({
-    queryKey: pageKey(space, id),
-    // A long page keeps loading on the daemon after a request answers `loading`, so this asks again until it is there.
-    queryFn: async ({ signal }): Promise<NotionPage> => {
-      for (;;) {
+    queryKey: key,
+    // A long page keeps loading on the daemon after a request answers `loading`, so this asks again until
+    // it is there. It does not read the query's abort signal: TanStack then rolls the data back to before
+    // the load when the view closes, which would drop edits made meanwhile.
+    queryFn: async (): Promise<NotionPage> => {
+      const before = client.getQueryData<NotionPage>(key);
+      let page: NotionPage | undefined;
+      while (!page) {
         const answer = await load({ space, id });
-        if (!("status" in answer)) return answer;
-        await new Promise((resolve) => setTimeout(resolve, PAGE_POLL_MS));
-        if (signal.aborted) throw new Error("Loading the page was cancelled");
+        if (!("status" in answer)) page = answer;
+        else await new Promise((resolve) => setTimeout(resolve, PAGE_POLL_MS));
       }
+      // Edits made while it loaded stay: the editor changed the page, so this older copy is dropped.
+      const now = client.getQueryData<NotionPage>(key);
+      return now && now !== before ? now : page;
     },
+    // The daemon already retries failed Notion requests; retrying here would list a long page again from the start.
+    retry: false,
     staleTime: kept ? Infinity : 30_000,
     initialData: () => kept?.data,
     // Edits live in this data under local block IDs; a reload behind the user's back would close the block being typed in.

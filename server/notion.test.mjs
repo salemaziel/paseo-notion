@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,8 @@ registerHooks({
   },
 });
 
-const { describeWorkspace, editPage, forgetOtherWorkspaces, getIndex, getPage, hashToken, verifyToken } = await import("./notion.ts");
+const { describeWorkspace, editPage, forgetOtherWorkspaces, getIndex, getPage, hashToken, setRequestWaitForTests, verifyToken, writeCache } =
+  await import("./notion.ts");
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -170,7 +171,7 @@ test("editPage persists title renames to disk cache and reports half-finished mo
   });
 });
 
-test("forgetOtherWorkspaces cancels an in-flight build and removes the empty cache dir", async () => {
+test("forgetOtherWorkspaces stops an in-flight build, which leaves nothing on disk", async () => {
   await withEnv(async (dir) => {
     const token = "ntn_test_cancel_1";
     let releaseSearch;
@@ -264,34 +265,174 @@ test("getPage loads a long, deeply nested page whole", async () => {
   });
 });
 
-test("describeWorkspace answers a stale name at once and reports a revoked token", async () => {
+const PAGE_ID = "88888888-8888-8888-8888-888888888888";
+const pageMeta = () =>
+  jsonResponse({
+    id: PAGE_ID,
+    object: "page",
+    last_edited_time: new Date().toISOString(),
+    url: "https://notion.so/p",
+    properties: { title: { type: "title", title: [{ plain_text: "P" }] } },
+  });
+const toggleBlock = (id, has_children) => ({ id, type: "toggle", has_children, toggle: { rich_text: [] } });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("getPage answers loading for a slow page, then gives the same load's result", async () => {
   await withEnv(async () => {
-    const token = "ntn_test_name_2";
-    let status = 200;
-    let releaseRefresh = () => {};
+    setRequestWaitForTests(30);
+    try {
+      let pageFetches = 0;
+      globalThis.fetch = async (url) => {
+        const path = String(url).replace("https://api.notion.com/v1", "");
+        if (path === `/pages/${PAGE_ID}`) {
+          pageFetches++;
+          return pageMeta();
+        }
+        await sleep(120);
+        return jsonResponse({ results: [toggleBlock("a", false)], has_more: false });
+      };
+      const token = "ntn_test_slow_1";
+      assert.deepEqual(await getPage(token, PAGE_ID), { status: "loading" });
+      assert.deepEqual(await getPage(token, PAGE_ID), { status: "loading" });
+      await sleep(150);
+      const page = await getPage(token, PAGE_ID);
+      assert.equal(page.blocks.length, 1);
+      // The second and third requests joined the first load instead of starting their own.
+      assert.equal(pageFetches, 1);
+    } finally {
+      setRequestWaitForTests(20_000);
+    }
+  });
+});
+
+test("getPage reports a failure that outlived its request once, and forgets an old one", async () => {
+  await withEnv(async () => {
+    setRequestWaitForTests(30);
+    const realNow = Date.now;
+    try {
+      let fail = true;
+      globalThis.fetch = async (url) => {
+        const path = String(url).replace("https://api.notion.com/v1", "");
+        if (path === `/pages/${PAGE_ID}`) return pageMeta();
+        await sleep(80);
+        return fail
+          ? jsonResponse({ message: "Bad request" }, 400)
+          : jsonResponse({ results: [toggleBlock("a", false)], has_more: false });
+      };
+      const token = "ntn_test_fail_1";
+      assert.deepEqual(await getPage(token, PAGE_ID), { status: "loading" });
+      await sleep(120);
+      await assert.rejects(getPage(token, PAGE_ID), /400/);
+      // Reported once: the next request starts a new load.
+      assert.deepEqual(await getPage(token, PAGE_ID), { status: "loading" });
+      await sleep(120);
+      // That one failed too, but the page is opened again much later: the old failure is not shown.
+      Date.now = () => realNow() + 5 * 60_000;
+      fail = false;
+      assert.deepEqual(await getPage(token, PAGE_ID), { status: "loading" });
+      await sleep(120);
+      assert.equal((await getPage(token, PAGE_ID)).blocks.length, 1);
+    } finally {
+      Date.now = realNow;
+      setRequestWaitForTests(20_000);
+    }
+  });
+});
+
+test("getPage treats a nested block deleted mid-load as empty and keeps at most three requests in flight", async () => {
+  await withEnv(async () => {
+    let inFlight = 0;
+    let most = 0;
     globalThis.fetch = async (url) => {
       const path = String(url).replace("https://api.notion.com/v1", "");
-      if (path !== "/users/me") throw new Error(`Unexpected fetch: ${path}`);
-      if (status === 200) return jsonResponse({ bot: { workspace_name: "Acme Workspace" } });
-      await new Promise((resolve) => {
-        releaseRefresh = resolve;
-      });
-      return jsonResponse({ message: "API token is invalid." }, status);
+      if (path === `/pages/${PAGE_ID}`) return pageMeta();
+      const parent = path.split("/")[2];
+      inFlight++;
+      most = Math.max(most, inFlight);
+      await sleep(5);
+      inFlight--;
+      if (parent === PAGE_ID) {
+        return jsonResponse({ results: Array.from({ length: 12 }, (_, i) => toggleBlock(`t${i}`, true)), has_more: false });
+      }
+      if (parent === "t3") return jsonResponse({ message: "Could not find block" }, 404);
+      return jsonResponse({ results: [toggleBlock(`${parent}-child`, false)], has_more: false });
     };
-    await verifyToken(token);
+    const page = await getPage("ntn_test_404_1", PAGE_ID);
+    assert.equal(page.blocks.length, 12);
+    assert.deepEqual(page.blocks[3].children, []);
+    assert.equal(page.blocks[4].children[0].id, "t4-child");
+    assert.ok(most <= 3, `at most 3 requests at once, saw ${most}`);
+  });
+});
 
+test("writeCache leaves nothing behind when its token is removed during the write", async () => {
+  await withEnv(async (dir) => {
+    const index = { tokenHash: "0123456789abcdef", builtAt: new Date().toISOString(), nodes: [], blockParents: {} };
+    // Not cancelled when the write starts, cancelled by the time it is renamed into place.
+    let checks = 0;
+    await writeCache(index.tokenHash, index, () => ++checks > 1);
+    await assert.rejects(() => access(join(dir, "paseo-notion")));
+    // Cancelled before anything is written: the directory it made goes too.
+    await writeCache(index.tokenHash, index, () => true);
+    await assert.rejects(() => access(join(dir, "paseo-notion")));
+  });
+});
+
+test("a tree whose cache file cannot be written still loads", async () => {
+  await withEnv(async (dir) => {
+    const token = "ntn_test_unwritable_1";
+    // A directory where the file should go makes the rename fail.
+    await mkdir(join(dir, "paseo-notion", `index-${hashToken(token)}.json`), { recursive: true });
+    globalThis.fetch = async () => jsonResponse({ results: [], has_more: false });
+    const result = await getIndex(token, true);
+    assert.equal(result.status, "ready");
+    // Only the blocking directory is there: the temporary file was removed.
+    const left = await readdir(join(dir, "paseo-notion"));
+    assert.deepEqual(left, [`index-${hashToken(token)}.json`]);
+    await rm(join(dir, "paseo-notion", left[0]), { recursive: true });
+  });
+});
+
+test("describeWorkspace refreshes a stale name: a revoked token shows its error, other failures keep the name", async () => {
+  await withEnv(async () => {
+    const token = "ntn_test_name_2";
+    let answer = () => jsonResponse({ bot: { workspace_name: "Acme Workspace" } });
+    globalThis.fetch = async () => answer();
+    await verifyToken(token);
     const realNow = Date.now;
-    Date.now = () => realNow() + 31 * 60_000;
+    let offset = 31 * 60_000;
+    Date.now = () => realNow() + offset;
     try {
-      status = 401;
-      // The refresh is held open; the stale name still answers without waiting for it.
-      const stale = await describeWorkspace(token);
-      assert.deepEqual(stale, { id: hashToken(token), name: "Acme Workspace" });
-      releaseRefresh();
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      answer = () => jsonResponse({ message: "Internal error" }, 500);
+      assert.deepEqual(await describeWorkspace(token), { id: hashToken(token), name: "Acme Workspace" });
+      offset += 2 * 60_000;
+      answer = () => jsonResponse({ message: "API token is invalid." }, 401);
       const revoked = await describeWorkspace(token);
       assert.equal(revoked.name, "Acme Workspace");
       assert.match(revoked.error, /401/);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
+test("describeWorkspace does not wait long for a slow refresh", async () => {
+  await withEnv(async () => {
+    const token = "ntn_test_name_3";
+    globalThis.fetch = async () => jsonResponse({ bot: { workspace_name: "Acme Workspace" } });
+    await verifyToken(token);
+    const realNow = Date.now;
+    Date.now = () => realNow() + 31 * 60_000;
+    let release;
+    globalThis.fetch = () => new Promise((resolve) => (release = () => resolve(jsonResponse({ bot: { workspace_name: "Renamed" } }))));
+    try {
+      const started = realNow();
+      assert.deepEqual(await describeWorkspace(token), { id: hashToken(token), name: "Acme Workspace" });
+      const waited = realNow() - started;
+      assert.ok(waited < 3_000, `waited ${waited} ms`);
+      release();
+      await sleep(10);
+      assert.equal((await describeWorkspace(token)).name, "Renamed");
     } finally {
       Date.now = realNow;
     }
