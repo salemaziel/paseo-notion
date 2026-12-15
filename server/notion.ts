@@ -547,9 +547,16 @@ export async function getPage(token: string, id: string): Promise<NotionPage | {
         pageControls.delete(key);
       }
     });
+    // Kept for a minute only, so a page nobody comes back for does not stay in memory.
+    const keep = (outcome: ({ value: NotionPage } | { error: Error }) & { at: number }) => {
+      pageOutcomes.set(key, outcome);
+      setTimeout(() => {
+        if (pageOutcomes.get(key) === outcome) pageOutcomes.delete(key);
+      }, PAGE_OUTCOME_MS).unref?.();
+    };
     current.then(
-      (value) => pageOutcomes.set(key, { value, at: Date.now() }),
-      (error: Error) => pageOutcomes.set(key, { error, at: Date.now() }),
+      (value) => keep({ value, at: Date.now() }),
+      (error: Error) => keep({ error, at: Date.now() }),
     );
     pageLoads.set(key, current);
     pageControls.set(key, control);
