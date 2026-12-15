@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --no-warnings --test shared/tree.test.mjs shared/edit.test.mjs shared/link.test.mjs server/token.test.mjs server/tokenStore.test.mjs server/limit.test.mjs server/notion.test.mjs client/blockKeys.test.mjs"
+    "test": "node --experimental-strip-types --no-warnings --test shared/tree.test.mjs shared/edit.test.mjs shared/link.test.mjs server/token.test.mjs server/tokenStore.test.mjs server/limit.test.mjs server/notion.test.mjs client/blockKeys.test.mjs client/session.test.mjs client/editor.test.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.1",
