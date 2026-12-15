@@ -403,6 +403,10 @@ test("a block removed while its insert was failing is never sent again", async (
   release();
   await h.session.queue;
   assert.equal(h.calls.length, 1);
+  assert.deepEqual(
+    h.session.unsaved.map((entry) => entry.op === "create" ? "create" : entry.change.op),
+    ["create", "delete"],
+  );
 
   fail = false;
   h.editor().retry();
@@ -560,7 +564,31 @@ test("act previous and next open the neighbouring editable block, including nest
   assert.equal(h.getEditing(), "c1");
   h.editor().act(b2, "previous", rich("two"));
   assert.equal(h.getEditing(), "c1");
+  // Nothing comes before the first block, so editing stays where it was.
+  h.editor().start("b2");
   h.editor().act(b1, "previous", rich("one"));
-  assert.equal(h.getEditing(), "c1");
+  assert.equal(h.getEditing(), "b2");
+  assert.equal(h.calls.length, 0);
+});
+
+test("act check toggles a to-do and ignores other blocks", async () => {
+  const h = makeHarness([todo("t1", "task", false), paragraph("b1", "one")], async () => ({ block: null }));
+  const [task, para] = h.getPage().blocks;
+
+  h.editor().act(task, "check", rich("task"));
+  h.editor().act(para, "check", rich("one"));
+  await h.session.queue;
+
+  assert.equal(h.getPage().blocks[0].to_do.checked, true);
+  assert.deepEqual(h.calls, [{ op: "check", blockId: "t1", checked: true }]);
+});
+
+test("act indent refuses when the block above cannot hold children", async () => {
+  const heading = { id: "h1", type: "heading_1", heading_1: { rich_text: rich("Title"), color: "default" }, parent: { type: "page_id", page_id: "page-1" }, has_children: false };
+  const h = makeHarness([heading, paragraph("b1", "one")], async () => ({ block: null }));
+
+  assert.equal(h.editor().act(h.getPage().blocks[1], "indent", rich("one")), false);
+  assert.deepEqual(pageOrder(h.getPage().blocks), ["h1", "b1"]);
+  await h.session.queue;
   assert.equal(h.calls.length, 0);
 });
