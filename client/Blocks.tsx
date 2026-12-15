@@ -15,7 +15,6 @@ import { messages } from "./messages";
 import { Checkbox, HoverPressable, NodeIcon } from "./parts";
 import { hasTextSelection } from "./web";
 
-
 // Notion block JSON, read field by field below.
 export type Block = {
   id: string;
